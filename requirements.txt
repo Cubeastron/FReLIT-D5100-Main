@@ -1,0 +1,3 @@
+# Required only for tools/capture_fits.py and tests/verify_alpaca_live.py.
+# firmware/build_payload.py uses Python 3 standard library only.
+numpy>=1.20
