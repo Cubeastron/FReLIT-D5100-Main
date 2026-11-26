@@ -1,82 +1,117 @@
+<div align="center">
+
 # FReLIT-CMOS
 
 *Firmware-defined Regional Light Integration Timing*
 
-**One sensor. Multiple time scales.**
+### **One physical sensor. Multiple logical cameras.**
 
-An open-source, non-destructive firmware research project for programmable regional exposure and decoupled multi-rate native 14-bit readout on stock CMOS camera hardware, initially targeting the **Nikon D5100** and its **Sony IMX071** image sensor (`v1.01b`).
+[English](README.md) | [简体中文](README_zh.md)
 
-FReLIT-CMOS unlocks spatially and temporally programmable image acquisition without redesigning the image sensor or replacing the original camera electronics—enabling simultaneous deep-sky imaging and hardware guiding, multi-scale HDR, and new computational imaging workflows over a single standard USB cable via open-standard **ASCOM Alpaca** (N.I.N.A., PHD2, SharpCap, KStars/Ekos) or standalone FITS CLI.
+<p align="center">
+  <a href="#how-it-works"><img height="20" src="https://img.shields.io/badge/RAW-Native_14--bit-1d4ed8?style=flat-square" alt="Native 14-bit RAW"></a>
+  <a href="#safety--license"><img height="20" src="https://img.shields.io/badge/Firmware-RAM_Only_%28No_Mod%29-059669?style=flat-square" alt="Zero Firmware Mod"></a>
+  <a href="#safety--license"><img height="20" src="https://img.shields.io/badge/License-PolyForm_Noncommercial_1.0-7c3aed?style=flat-square" alt="PolyForm Noncommercial 1.0"></a>
+  <a href="#scope--roadmap"><img height="20" src="https://img.shields.io/badge/Target-Nikon_D5100_%2F_IMX071-334155?style=flat-square" alt="Nikon D5100 IMX071"></a>
+</p>
 
-## Measured Hardware Specs
+</div>
 
-| Property | Main (`camera/0`) | Guide (`camera/1`) |
+---
+
+**FReLIT-CMOS** is a non-commercial open-source firmware and sensor-timing research project for off-the-shelf consumer DSLRs, initially verified on a stock **Nikon D5100** (**Sony IMX071** 16.2 MP APS-C sensor, 4.78 µm pixel pitch, RGGB Bayer array, official firmware `v1.01b`).
+
+Without custom silicon, circuit modification, or camera firmware ROM patching, FReLIT-CMOS loads a 1.7 KB control program into volatile camera RAM during Live View to take over the sensor bus, inject on-demand row-band readout and sleep commands, and apply the camera's native 14-bit still-capture hardware parameters—enabling one physical sensor to serve multiple independent exposure tasks for **computational imaging, multi-scale HDR, and open-protocol scientific imaging experiments**.
+
+<p align="center">
+  <img src="docs/assets/frelit_architecture.png" alt="FReLIT-CMOS Hardware Command and 14-bit Readout Flow" width="100%">
+</p>
+
+---
+
+## How It Works
+
+### 1. Comparing the Two Stock Capture Paths
+
+| Dimension | Still Capture | Live View |
 |---|---|---|
-| Active resolution | `4928 × 2912` (14.35 MP, rows `368..3279`) | `2464 × 240` Mono 2×2 (`9.56 µm`) or `4928 × 240` RGGB (`--raw-guide`) |
-| Native ADC bit depth | **True 14-bit (`step_gcd = 1`, uniform 25% `mod 4`)** | **True 14-bit (`step_gcd = 1`, uniform 25% `mod 4`)** |
-| Linear usable range | `0 .. 15,800` ADU (`13.95 bit`, matches factory D5100 NEF) | `0 .. 65,532` (2×2 summed) / `0 .. 15,800` (`--raw-guide`) |
-| Read noise `@ ISO 100` | `0.89 ADU` (~2.6 e⁻, measured on right optical black) | Same IMX071 `MODE 0` ADC |
-| Exposure control | `0.1 s .. 3600 s`, `PS06` zero-glow PowerSave sleep | `0.1 s .. 10 s` independent single-frame hardware integration |
-| Flash modification | **None** (1714 B transient RAM payload, full restore on exit) | Same |
+| **Shutter & mirror** | Closes mechanical shutter and drops mirror after every frame | Mirror stays locked up; mechanical shutter stays continuously open |
+| **Control model** | Closed state machine executes one fixed global exposure, fully locked | Continuous electronic frame loop with USB service channel online |
+| **Native quality** | Full native 14-bit (~15,800 linear levels, ~1.2 ADU read noise) | Locked to 10-bit ADC + 12-bit crop (256 levels / 8-bit) with 10–30 fps readout glow |
+| **Mid-exposure commands** | **Not possible** (cannot interrupt or read partial rows mid-exposure) | **Possible** (open shutter + interruptible electronic loop) |
 
-## Repository Layout
+### 2. Mid-Stream Takeover & Independent Row-Band Exposure
 
-```text
-frelit-cmos/
-├── firmware/
-│   ├── fr80_asm.py                  # Minimal FR80 code emitter
-│   ├── build_payload.py             # Deterministic 14-bit MODE 0 3-zone payload builder
-│   └── vcmos_d5100_raw14.bin        # 1792 B transient RAM payload (1714 B code)
-├── alpaca/
-│   ├── VirtualCmosAlpaca.cs         # Windows WPD USB bridge + ASCOM Alpaca ICameraV3 server
-│   ├── build.ps1                    # Zero-SDK build using built-in .NET 4.0 x86 csc.exe
-│   └── lib/                         # Standard Windows WPD COM interop wrappers
-├── tools/
-│   └── capture_fits.py              # Zero-dependency native 14-bit FITS capture & inspection CLI
-├── docs/
-│   ├── native-14bit-architecture.md # Physical principle & verified benchmarks
-│   └── hardware-contract.md         # Single-page register, memory map & Mailbox ABI for porters
-└── tests/
-    ├── test_payload_build.py        # Verifies bit-exact payload build & size budget
-    ├── test_fits_writer.py          # Verifies FITS block alignment & unsigned 16-bit round-trip
-    └── verify_alpaca_live.py        # Concurrent N.I.N.A.+PHD2 verifier (--mock / --live)
-```
+Inside the Nikon D5100, three core hardware blocks work together: the **EXPEED 2** main processor, the **EI-155** external timing generator, and the **Sony IMX071** CMOS sensor. Once Live View is active, the host loads a ~1.7 KB runtime control program into volatile camera RAM over a standard USB cable (zero firmware ROM edits; exiting or powering off restores the body completely), **pausing the stock preview loop** while keeping the mirror up and Nikon's hardware thermistor overheat protection active.
+
+With bus control handed over, the host dispatches on-demand commands (full-array reset, targeted row-band readout, full-frame readout, independent analog gain, and clean restore), which the camera main CPU forwards over SPI directly to **Sony IMX071**:
+- **Scan only the target band while other rows keep integrating**: A windowed readout scans and digitizes only the addressed horizontal row range (~0.1 s readout), automatically resetting those rows to start their next exposure. Every unscanned row remains untouched across a sharp 1-row physical boundary and continues accumulating light linearly, with independent analog gain (ISO 100–3200) selectable per readout.
+- **Idle sleep suppresses glow**: Between readouts, the sensor enters low-power sleep to avoid the heat and amplifier glow of continuous streaming.
+- **Lossless pixel readback**: Captured pixels stream through the front-end into camera RAM and back to the host over the same USB cable (~86 ms binary transfer).
+
+### 3. Swapping Live View Defaults for Still 14-bit Hardware Parameters
+
+Running inside Live View's open-shutter framework alone would still produce low-bit-depth frames. On takeover, the control program reuses the camera ROM's built-in still-capture parameters across three hardware blocks:
+- **Timing generator (EI-155)**: Switches from the fast 29.0 µs preview line clock to the 35.0 µs precision still clock for full 14-bit ADC conversion;
+- **Image sensor (Sony IMX071)**: Switches from 10-bit preview mode to native 14-bit still mode (`MODE 0`);
+- **Image front-end & DMA (EXPEED 2)**: Switches to `1.0×` unity digital gain and lossless 16-bit Big-Endian RAM writes, bypassing the stock 12-bit truncation (measured ~15,800 ADU linear range, 0.89 ADU / ~2.6 e⁻ dark read noise at ISO 100).
+
+On exit, all hardware parameters, interrupts, and RAM buffers are restored verbatim. Complete register maps, USB/SPI protocol definitions, and live benchmark comparisons are documented in [docs/hardware-contract.md](docs/hardware-contract.md) and [docs/native-14bit-architecture.md](docs/native-14bit-architecture.md).
+
+---
 
 ## Quick Start (Windows)
 
+**Prerequisites**: A stock **Nikon D5100 running official Nikon firmware `v1.01`** (mode dial set to `M`, standard USB cable, no SD card or third-party camera drivers needed), Python 3, and built-in Windows `.NET 4.0`. The repository ships with a default dual-band reference profile (row-band coordinates can be freely edited in [firmware/build_payload.py](firmware/build_payload.py)).
+
 ```powershell
-# 1. Build the transient 14-bit RAM payload (Python 3 stdlib only) and ASCOM Alpaca server
+# 1. Build the runtime RAM payload (Python 3 stdlib only) and host bridge server
 python firmware\build_payload.py
 powershell -ExecutionPolicy Bypass -File alpaca\build.ps1
 
-# 2a. Run standalone FITS capture directly (no N.I.N.A. required; requires numpy: pip install -r requirements.txt)
+# 2a. Standalone FITS capture CLI: acquire dual-band native 14-bit unsigned FITS (requires numpy: pip install -r requirements.txt)
 python tools\capture_fits.py --auto-server --exp 2.0 --gain 100 --guide-count 2 --out captures
 
-# 2b. Or start the ASCOM Alpaca server for N.I.N.A. + PHD2 + SharpCap
+# 2b. Or launch the open ASCOM Alpaca dual-channel server for any standard Alpaca client
 .\alpaca\bin\VirtualCmosAlpaca.exe
 ```
 
-In **N.I.N.A.**, select `VirtualCMOS D5100 Main (14-bit)` via Alpaca discovery (`UDP 32227`); in **PHD2**, select `VirtualCMOS D5100 Guide (14-bit)`. Press `Ctrl+C` in the server console to run self-contained `CMD 4` cleanup and restore the D5100 to stock standby (`lv=0`).
+- **Standalone FITS CLI (`tools/capture_fits.py`)**: Zero third-party imaging software dependencies; acquires synchronized unsigned 16-bit FITS frames across both bands and reports per-channel quantization and noise statistics.
+- **Open ASCOM Alpaca Interface (`VirtualCmosAlpaca.exe`)**: Exposes two independent `ICameraV3` logical cameras (`UDP 32227` auto-discovery, fast binary `ImageBytes`, ROI subframe): `camera/0` outputs `4928 × 2912` RGGB (`MaxADU = 16383`), and `camera/1` defaults to 2×2 binned `2464 × 240` mono (pass `--raw-guide` for `4928 × 240` raw 14-bit RGGB).
+- **Clean Exit**: Press `Ctrl+C` (or disconnect clients) to automatically restore the D5100 to stock standby (`lv=0`).
 
-## Where to Adapt / Extend
+---
 
-| Goal | Exact File to Read / Edit |
-|---|---|
-| Port host controller to Linux (`libusb`), macOS, INDI, or Rust | Read [docs/hardware-contract.md](docs/hardware-contract.md) and drive `firmware/vcmos_d5100_raw14.bin` via `CMD 1..6` |
-| Adjust Guide strip height (`WIN_START` / `WIN_H`) or `PS06` timing | Edit [firmware/build_payload.py](firmware/build_payload.py) and re-run `python firmware/build_payload.py` |
-| Customize ASCOM properties, binning, or ROI behavior | Edit [alpaca/VirtualCmosAlpaca.cs](alpaca/VirtualCmosAlpaca.cs) and re-run `alpaca/build.ps1` |
-| Script automated dark/flat/sky sequences directly to FITS | Edit or wrap [tools/capture_fits.py](tools/capture_fits.py) |
+## Repository Structure
 
-## Verification & Safety
-
-```powershell
-# Offline unit tests + mock Alpaca concurrent test
-python -m unittest discover -s tests -v
-python tests\verify_alpaca_live.py --mock
-
-# Live Nikon D5100 verification (requires D5100 v1.01b connected via USB)
-python tests\verify_alpaca_live.py --live
+```text
+frelit-cmos/
+├── firmware/    # Standalone assembler, deterministic 14-bit payload builder, and verified runtime binary
+├── alpaca/      # Single-process Windows WPD USB bridge + ASCOM Alpaca ICameraV3 server & zero-SDK build script
+├── tools/       # Zero-dependency native 14-bit FITS capture and inspection CLI
+├── docs/        # Single-page hardware contract (hardware-contract.md), benchmark notes, and diagrams
+├── tests/       # Offline unit tests (payload SHA-256 / FITS round-trip) and live dual-channel verifier (--mock / --live)
+└── LICENSE      # PolyForm Noncommercial License 1.0.0
 ```
 
-- **Firmware requirement**: Stock Nikon D5100 `v1.01b` (`0x8FEFB200 == 0x8FECC1FC`). The server aborts safely if another firmware version is detected.
-- **No proprietary firmware redistributed**: This repository contains only our clean-room FR80 payload builder, hardware contract notes, standard Windows WPD COM interop wrappers (`alpaca/lib/`), and open-standard Alpaca/FITS host tools.
+```powershell
+python -m unittest discover -s tests -v        # Offline unit tests (payload SHA-256 + FITS format)
+python tests\verify_alpaca_live.py --mock      # Offline ASCOM Alpaca + ImageBytes + UDP discovery check
+python tests\verify_alpaca_live.py --live      # Live Nikon D5100 concurrent dual-band + ROI + restore check
+```
+
+---
+
+## Scope & Roadmap
+
+- **Physical boundaries**: Row-band destructive rolling readout (NOT non-destructive readout / NDR)—reading a row band resets that band's photodiodes; matches factory 14-bit Still NEF hardware black-level subtraction (~600 ADU); currently verified on stock Nikon D5100 `v1.01b` only (enforces an exact firmware fingerprint check before touching memory).
+- **Roadmap**: Cross-platform `libusb` / Linux **INDI** host driver; runtime-parameterized row-band coordinates; optional unclipped positive black-level pedestal toggle; hardware profile generalization to sibling Sony IMX071 / EXPEED 2 bodies (e.g., Nikon D7000).
+
+---
+
+## Safety & License
+
+- **Non-destructive & clean-room**: The control program resides strictly in volatile camera RAM and restores the body 100% to stock on exit or power-off while keeping hardware thermistor overheat protection active. No proprietary Nikon firmware binaries are redistributed.
+- **Non-Commercial Research License**: Released under the **[PolyForm Noncommercial License 1.0.0](LICENSE)** (`PolyForm-Noncommercial-1.0.0`) strictly for **non-commercial scientific research, academic study, and personal hardware-timing experimentation**. Commercial use is not permitted under this license. Provided *"as is"*, without warranty of any kind (including third-party patent clearance or non-infringement).
+  > `Required Notice: Copyright (c) 2026 Narrowcat (https://github.com/Narrowcat/FReLIT-CMOS)`
+- **Acknowledgments**: Grateful to early **Nikon Hacker** community contributors for public IMX071 register and Nikon PTP service documentation, and to the **ASCOM Alpaca** open interface community.

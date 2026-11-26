@@ -1,0 +1,117 @@
+<div align="center">
+
+# FReLIT-CMOS
+
+*Firmware-defined Regional Light Integration Timing*
+
+### **一颗物理传感器，多台逻辑相机。**
+
+[English](README.md) | [简体中文](README_zh.md)
+
+<p align="center">
+  <a href="#实现原理"><img height="20" src="https://img.shields.io/badge/RAW-原生_14--bit-1d4ed8?style=flat-square" alt="原生 14-bit RAW"></a>
+  <a href="#安全与许可"><img height="20" src="https://img.shields.io/badge/固件-零刷机_%28纯内存%29-059669?style=flat-square" alt="零刷机纯内存注入"></a>
+  <a href="#安全与许可"><img height="20" src="https://img.shields.io/badge/许可-PolyForm_非商业科研_1.0-7c3aed?style=flat-square" alt="PolyForm 非商业科研许可 1.0"></a>
+  <a href="#范围与路线图"><img height="20" src="https://img.shields.io/badge/硬件-Nikon_D5100_%2F_IMX071-334155?style=flat-square" alt="Nikon D5100 IMX071"></a>
+</p>
+
+</div>
+
+---
+
+**FReLIT-CMOS** 是一个面向市售消费级单反相机的非商业开源固件与传感时序研究项目，首发验证机型为原厂 **Nikon D5100**（**Sony IMX071** 16.2 MP APS-C 传感器，4.78 µm 像元、RGGB 拜耳阵列，官方固件 `v1.01b`）。
+
+无需定制传感器芯片、改造电路或刷写机身固件，本项目在实时预览状态下向机身运行内存加载 1.7 KB 控制程序以接管传感器总线，按需下发行带读出与休眠指令，并切换至原厂静态拍照的原生 14-bit 硬件配置，使单颗市售传感器能够并行执行多个独立曝光任务（适用于计算成像、多尺度 HDR 与开放协议科学成像实验）。
+
+<p align="center">
+  <img src="docs/assets/frelit_architecture_zh.png" alt="FReLIT-CMOS 命令自顶向下穿过机内硬件的执行链路" width="100%">
+</p>
+
+---
+
+## 实现原理
+
+### 1. 原厂两条拍摄链路的差异
+
+| 对比维度 | 静态拍照（Still） | 实时预览（Live View） |
+|---|---|---|
+| **快门与反光板** | 每帧曝光结束后闭合机械快门、落下反光板 | 反光板常抬、机械快门全程常开 |
+| **驱动方式** | 由封闭状态机连续完成固定全幅曝光，曝光期间控制权锁定 | 由电子帧循环逐帧驱动，且 USB 服务通道全程在线 |
+| **原生画质** | 完整原生 14-bit（线性范围约 15,800 级，暗噪约 1.2 ADU） | 受限于 10-bit ADC 与 12-bit 截断（有效灰阶仅 256 级 / 8-bit），且 10–30 fps 连续读出易引入放大器辉光 |
+| **能否中途插入命令** | **不能**（曝光期间无法中断或单独读出局部行带） | **可以**（快门常开，且可暂停电子循环并接管传感器） |
+
+### 2. 中途接管与行带独立曝光
+
+Nikon D5100 内部由 **EXPEED 2** 主控处理器、**EI-155** 外部定时芯片与 **Sony IMX071** 图像传感器三块核心硬件协同工作。进入实时预览后，主机经标准 USB 连接将约 1.7 KB 的运行期控制程序加载至机身易失性内存（不修改机身固件，退出或断电即完全恢复），**暂停原厂连续预览循环**，同时维持反光板常抬并保留原厂热敏电阻过热保护。
+
+接管总线后，主机按需下发控制指令（全幅复位、局部行带读出、全幅读出、独立模拟增益与退出还原），由机身主控处理器解析并经 SPI 总线转发至 **Sony IMX071** 执行：
+- **仅扫描目标行带，未扫描行继续积分**：下发窗口读出指令后，传感器仅扫描并读出指定起止范围的水平行带（读出耗时约 0.1 s），读出同时复位该行带并开启新一轮曝光；其余未扫描行跨越 1 行物理边界保持不受干扰、持续线性累积曝光，且每次读出均可独立配置 ISO 100–3200 模拟增益。
+- **读出间隙休眠，抑制辉光**：两次读出之间将传感器置入低功耗休眠状态，避免连续扫描带来的电路发热与放大器辉光。
+- **原始图像回传**：读出的像素经图像前端写入机身内存，再经同一 USB 连接传回主机（二进制传输单帧约 86 ms）。
+
+### 3. 将实时预览参数替换为静态 14-bit 配置
+
+若沿用实时预览的默认参数，读出结果仍受限于低位深管线。因此，控制程序在接管总线的同时复用机身固件内置的静态拍照配置，同步替换三处硬件参数：
+- **定时芯片（EI-155）**：由 29.0 µs 预览行时序切换为 35.0 µs 静态高精度行时序，满足 14-bit 模数转换周期；
+- **传感器（Sony IMX071）**：由 10-bit 预览模式切换为原生 14-bit 静态模式（`MODE 0`）；
+- **图像前端与 DMA（EXPEED 2）**：切换为 `1.0×` 单位数字增益与 16-bit 大端无损直写内存，绕过原厂 12-bit 截断（实测线性范围约 15,800 ADU，ISO 100 暗区读噪 0.89 ADU / 约 2.6 e⁻）。
+
+退出时全部硬件参数、中断与内存均完整恢复。完整的底层寄存器、USB 指令、SPI 数据包定义与实机对比数据见 [docs/hardware-contract.md](docs/hardware-contract.md) 与 [docs/native-14bit-architecture.md](docs/native-14bit-architecture.md)。
+
+---
+
+## 快速开始（Windows）
+
+**环境要求**：运行尼康官方 `v1.01` 固件的原厂 Nikon D5100（模式拨盘置于 `M` 档，标准 USB 线连接，无需 SD 卡与第三方驱动）、Python 3 与 Windows 自带 `.NET 4.0`。仓库默认附带一套双行带参考配置（行带起止位置可在 [firmware/build_payload.py](firmware/build_payload.py) 中自行修改）。
+
+```powershell
+# 1. 编译运行期 RAM 载荷（Python 3 标准库）与本地宿主服务
+python firmware\build_payload.py
+powershell -ExecutionPolicy Bypass -File alpaca\build.ps1
+
+# 2a. 独立 FITS 实拍 CLI：采集双行带原生 14-bit 无符号 FITS（需 numpy：pip install -r requirements.txt）
+python tools\capture_fits.py --auto-server --exp 2.0 --gain 100 --guide-count 2 --out captures
+
+# 2b. 或启动开放 ASCOM Alpaca 双通道服务，供任意标准 Alpaca 客户端连接
+.\alpaca\bin\VirtualCmosAlpaca.exe
+```
+
+- **独立 FITS CLI（`tools/capture_fits.py`）**：零第三方成像软件依赖，同步采集双行带标准无符号 16-bit FITS 并输出各通道量化与底噪统计。
+- **ASCOM Alpaca 开放接口（`VirtualCmosAlpaca.exe`）**：按标准 `ICameraV3` 协议暴露两台独立逻辑相机（UDP `32227` 自动发现、二进制 `ImageBytes` 传输与 ROI 子帧）：`camera/0` 输出 `4928 × 2912` RGGB（`MaxADU = 16383`），`camera/1` 默认 2×2 合并输出 `2464 × 240`（附加 `--raw-guide` 参数输出 `4928 × 240` 原始 14-bit RGGB）。
+- **安全退出**：按 `Ctrl+C` 或断开客户端连接，自动执行还原流程，使机身恢复至原厂待机态（`lv=0`）。
+
+---
+
+## 仓库结构
+
+```text
+frelit-cmos/
+├── firmware/    # 独立汇编器、确定性 14-bit 载荷构建器与已验证的运行期载荷
+├── alpaca/      # 单进程 Windows WPD USB 桥 + ASCOM Alpaca ICameraV3 服务与零 SDK 编译脚本
+├── tools/       # 零第三方依赖的原生 14-bit FITS 实拍与质检 CLI
+├── docs/        # 单页硬件契约（hardware-contract.md）、实测对比笔记与架构图
+├── tests/       # 离线单测（载荷哈希 / FITS 往返）与双通道并发验证脚本（--mock / --live）
+└── LICENSE      # PolyForm Noncommercial License 1.0.0
+```
+
+```powershell
+python -m unittest discover -s tests -v        # 离线单测（载荷哈希 + FITS 格式）
+python tests\verify_alpaca_live.py --mock      # 离线模拟 ASCOM Alpaca + ImageBytes + UDP
+python tests\verify_alpaca_live.py --live      # 真机双行带并发曝光 + ROI + 无损还原验收
+```
+
+---
+
+## 范围与路线图
+
+- **物理边界**：属于行带级破坏性滚动窗口读出（非无损读出 NDR），读出某一行带即重置该行带电荷；保留与原厂 14-bit Still NEF 一致的硬件黑电平扣除（约 600 ADU）；当前仅验证原厂 Nikon D5100 `v1.01b`（连接前强制校验固件指纹，不匹配即中止）。
+- **后续计划**：跨平台 `libusb` / Linux **INDI** 宿主端；运行期动态传入任意行带坐标；可选未截断正黑电平基底开关；向同平台 Sony IMX071 / EXPEED 2 机身（如 Nikon D7000）泛化。
+
+---
+
+## 安全与许可
+
+- **无损与合规**：控制程序仅驻留易失性运行内存，退出或断电即 100% 还原原厂状态，保留原厂热敏电阻过热保护；仓库不包含任何尼康受版权保护的固件二进制。
+- **非商业科研许可**：本项目依据 **[PolyForm Noncommercial License 1.0.0](LICENSE)**（`PolyForm-Noncommercial-1.0.0`）发布，**仅授权用于非商业目的的科学研究、学术探讨与个人硬件定时实验**，禁止未经许可的商业化使用。软件按“现状（AS IS）”提供，不附带任何明示或默示担保（含第三方专利合规或不侵权担保）。
+  > `Required Notice: Copyright (c) 2026 Narrowcat (https://github.com/Narrowcat/FReLIT-CMOS)`
+- **致谢**：感谢早期 **Nikon Hacker** 社区公开的 IMX071 寄存器与尼康 PTP 服务资料，以及 **ASCOM Alpaca** 开放协议社区。
