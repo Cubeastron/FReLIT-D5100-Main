@@ -352,6 +352,19 @@ public static class VirtualCmosAlpaca {
                 uint pbase = Big32(MemRead(cam, 0x8FEFB200U, 4), 0);
                 if (pbase != PARAM_BASE) throw new InvalidDataException("Firmware mismatch (requires Nikon D5100 v1.01b): 0x" + pbase.ToString("X8"));
 
+                // Auto-recover if a previous session exited abnormally while resident MODE 0 was still active.
+                if (Big32(MemRead(cam, MBOX_ADDR + 0x10CU, 4), 0) == 1U) {
+                    Log("[hw] Stale resident MODE 0 session detected; running CMD_CLEANUP auto-recovery...");
+                    try {
+                        ExecMbox(4, 0, 0, 0);
+                        lvStarted = true;
+                        Thread.Sleep(350);
+                        Log("[hw] Stale resident session recovered to MODE 1.");
+                    } catch (Exception re) {
+                        Log("[hw] Stale recovery warning: " + re.Message);
+                    }
+                }
+
                 origStaging = MemRead(cam, PAYLOAD_ADDR, PAYLOAD_SIZE);
                 MemWrite(cam, PAYLOAD_ADDR, payload);
                 if (Sha256Hex(MemRead(cam, PAYLOAD_ADDR, PAYLOAD_SIZE)) != payloadSha) throw new InvalidDataException("Payload verify mismatch");
@@ -551,7 +564,9 @@ public static class VirtualCmosAlpaca {
 
     static void HardwareLoop() {
         long lastHbMs = NowMs();
-        long lastGuideReadMs = NowMs();
+        long guideResetStartMs = NowMs();
+        bool guideArmed = false;
+        long guideReadStartMs = 0;
         bool mainActive = false;
         long mainEndMs = 0;
 
@@ -560,12 +575,14 @@ public static class VirtualCmosAlpaca {
             if (g_wantHwOpen && !g_hw.IsOpen) {
                 g_hwOpenResult = g_hw.Open();
                 lastHbMs = NowMs();
-                lastGuideReadMs = NowMs();
+                guideResetStartMs = lastHbMs;
+                guideArmed = false;
                 mainActive = false;
                 g_hwConnDone.Set();
                 if (!g_hwOpenResult) { g_wantHwOpen = false; continue; }
             } else if (!g_wantHwOpen && g_hw.IsOpen) {
                 g_hw.Close();
+                guideArmed = false;
                 mainActive = false;
                 g_hwConnDone.Set();
                 continue;
@@ -605,9 +622,12 @@ public static class VirtualCmosAlpaca {
                     }
                 }
                 if (startMain) {
+                    long tm0 = NowMs();
                     if (!g_mockMode) g_hw.ExecMbox(6, 1, GainToApgc(guide.Gain), GainToApgc(mainGain));
                     now = NowMs();
-                    lastGuideReadMs = now;
+                    guideResetStartMs = tm0;
+                    guideArmed = false;
+                    lastHbMs = now;
                     mainActive = true;
                     mainEndMs = now + (long)Math.Round(mainDur * 1000.0);
                     lock (main.Sync) {
@@ -633,12 +653,15 @@ public static class VirtualCmosAlpaca {
                     lock (guide.Sync) { gg = guide.Gain; }
                     long t0 = NowMs();
                     if (!g_mockMode) g_hw.ExecMbox(3, 1, GainToApgc(gg), GainToApgc(mg));
+                    // CMD 3 resets the full sensor (including Zone 1); invalidate Guide arming BEFORE USB download
+                    // so any queued Guide request cleanly flushes Zone 1 instead of leaking ReadMainFrame download time.
+                    guideResetStartMs = t0;
+                    guideArmed = false;
                     lock (main.Sync) { main.State = STATE_DOWNLOAD; }
                     ushort[] frame = g_hw.ReadMainFrame(sx, sy, nx, ny, bn);
                     long dt = NowMs() - t0;
                     mainActive = false;
-                    lastGuideReadMs = NowMs();
-                    lastHbMs = lastGuideReadMs;
+                    lastHbMs = NowMs();
                     lock (main.Sync) {
                         main.FrameData = frame;
                         main.FrameW = nx;
@@ -654,11 +677,11 @@ public static class VirtualCmosAlpaca {
                 bool wantGuide = false;
                 double guideDur = 0;
                 int gGain = 0, gsx = 0, gsy = 0, gnx = 0, gny = 0;
-                long gEndMs = 0;
                 lock (guide.Sync) {
                     if (guide.AbortReq) {
                         guide.AbortReq = false;
                         guide.ReqPending = false;
+                        guideArmed = false;
                         guide.State = STATE_IDLE;
                     } else if (guide.ReqPending) {
                         wantGuide = true;
@@ -673,46 +696,63 @@ public static class VirtualCmosAlpaca {
                             guide.LastDurationSec = guideDur;
                             guide.ExpStartMs = now;
                             guide.ExpEndMs = now + (long)Math.Round(guideDur * 1000.0);
+                            guideArmed = false;
                         }
-                        gEndMs = guide.ExpEndMs;
                     }
                 }
                 if (wantGuide) {
                     long gExpMs = (long)Math.Round(guideDur * 1000.0);
-                    // If Guide sat idle > duration+300ms since last readout, flush ONLY Guide zone so t=0 is clean!
-                    if (now - lastGuideReadMs > gExpMs + 300) {
-                        if (!g_mockMode) g_hw.ExecMbox(2, 1, GainToApgc(gGain), GUIDE_FM);
-                        lastGuideReadMs = NowMs();
-                        now = lastGuideReadMs;
-                        gEndMs = now + gExpMs;
-                        lock (guide.Sync) {
-                            guide.ExpStartMs = now;
-                            guide.ExpEndMs = gEndMs;
-                            guide.LastStartUtc = DateTime.UtcNow;
+                    if (!guideArmed) {
+                        // Defer arming if Main will finish and reset the full sensor before this Guide frame completes.
+                        bool mainWouldClobber = mainActive && (mainEndMs - now) < gExpMs + 150L;
+                        if (!mainWouldClobber) {
+                            // Always flush ONLY Zone 1 at t=0 of each Guide request so pre-request idle/USB time
+                            // never leaks into integration. Because Call #1 (flush) and Call #2 (readout) execute the
+                            // identical pre-SSBRK path, scheduling Call #2 at (tf0 + gExpMs) yields exact row-to-row
+                            // physical integration = (tr0 - tf0) = gExpMs regardless of window height / DMA guard delay.
+                            long tf0 = NowMs();
+                            if (!g_mockMode) g_hw.ExecMbox(2, 1, GainToApgc(gGain), GUIDE_FM);
+                            guideResetStartMs = tf0;
+                            guideReadStartMs = tf0 + gExpMs;
+                            guideArmed = true;
+                            now = NowMs();
+                            lastHbMs = now;
+                            lock (guide.Sync) {
+                                guide.ExpStartMs = tf0;
+                                guide.ExpEndMs = guideReadStartMs;
+                                guide.LastStartUtc = DateTime.UtcNow;
+                            }
                         }
                     }
-                    // Read Guide when within 115ms of target end (CMD 2 takes ~100ms), unless Main finishes sooner!
-                    long remGuide = gEndMs - now;
-                    bool mainSooner = mainActive && (mainEndMs - now) < Math.Max(0L, remGuide - 115L);
-                    if (!mainSooner && remGuide <= 115) {
-                        lock (guide.Sync) { guide.State = STATE_READING; }
-                        long t0 = NowMs();
-                        if (!g_mockMode) g_hw.ExecMbox(2, 1, GainToApgc(gGain), GUIDE_FM);
-                        lock (guide.Sync) { guide.State = STATE_DOWNLOAD; }
-                        ushort[] gframe = g_hw.ReadGuideFrame(gsx, gsy, gnx, gny);
-                        long dt = NowMs() - t0;
-                        lastGuideReadMs = NowMs();
-                        lastHbMs = lastGuideReadMs;
-                        lock (guide.Sync) {
-                            guide.FrameData = gframe;
-                            guide.FrameW = gnx;
-                            guide.FrameH = gny;
-                            guide.ReqPending = false;
-                            guide.ImageReady = true;
-                            guide.State = STATE_IDLE;
+                    if (guideArmed) {
+                        now = NowMs();
+                        if (now >= guideReadStartMs) {
+                            lock (guide.Sync) { guide.State = STATE_READING; }
+                            long tr0 = NowMs();
+                            long hwExpMs = tr0 - guideResetStartMs;
+                            uint cmd2DtMs = 0;
+                            if (!g_mockMode) {
+                                uint[] st = g_hw.ExecMbox(2, 1, GainToApgc(gGain), GUIDE_FM);
+                                cmd2DtMs = (st != null && st.Length > 3) ? st[3] : 0U;
+                            }
+                            guideResetStartMs = tr0;
+                            guideArmed = false;
+                            lock (guide.Sync) { guide.State = STATE_DOWNLOAD; }
+                            ushort[] gframe = g_hw.ReadGuideFrame(gsx, gsy, gnx, gny);
+                            long dt = NowMs() - tr0;
+                            lastHbMs = NowMs();
+                            lock (guide.Sync) {
+                                guide.FrameData = gframe;
+                                guide.FrameW = gnx;
+                                guide.FrameH = gny;
+                                guide.ReqPending = false;
+                                guide.ImageReady = true;
+                                guide.State = STATE_IDLE;
+                            }
+                            Log(String.Format("[guide] Exposure DONE {0}x{1} 14-bit (hw_exp={2}ms, cmd2={3}ms, read+dl={4}ms)",
+                                gnx, gny, hwExpMs, cmd2DtMs, dt));
+                            continue;
                         }
-                        Log(String.Format("[guide] Exposure DONE {0}x{1} 14-bit (read+dl={2}ms)", gnx, gny, dt));
-                        continue;
                     }
                 }
 
@@ -728,14 +768,15 @@ public static class VirtualCmosAlpaca {
                     long r = mainEndMs - NowMs();
                     if (r < sleepMs) sleepMs = (int)Math.Max(1, r);
                 }
-                if (wantGuide) {
-                    long r = (gEndMs - 115) - NowMs();
+                if (wantGuide && guideArmed) {
+                    long r = guideReadStartMs - NowMs();
                     if (r < sleepMs) sleepMs = (int)Math.Max(1, r);
                 }
                 g_hwWake.WaitOne(sleepMs);
             } catch (Exception e) {
                 Log("[hw] Loop error: " + e.Message);
                 mainActive = false;
+                guideArmed = false;
                 lock (main.Sync) { main.ReqPending = false; main.State = STATE_IDLE; }
                 lock (guide.Sync) { guide.ReqPending = false; guide.State = STATE_IDLE; }
                 g_hw.Close();
