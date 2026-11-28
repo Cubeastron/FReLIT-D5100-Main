@@ -24,12 +24,24 @@
 Without custom silicon, circuit modification, or camera firmware ROM patching, FReLIT-CMOS loads a 1.7 KB control program into volatile camera RAM during Live View to take over the sensor bus, inject on-demand row-band readout and sleep commands, and apply the camera's native 14-bit still-capture hardware parameters—enabling one physical sensor to serve multiple independent exposure tasks for **computational imaging, multi-scale HDR, and open-protocol scientific imaging experiments**.
 
 <p align="center">
-  <img src="docs/assets/frelit_architecture.png" alt="FReLIT-CMOS Hardware Command and 14-bit Readout Flow" width="100%">
+  <img src="docs/assets/frelit_5050_showcase.png" alt="FReLIT-CMOS Single-Sensor 50/50 Dual-Time-Scale 14-bit Capture" width="100%">
+</p>
+
+<p align="center">
+  <img src="docs/assets/frelit_5050_loop.gif" alt="FReLIT-CMOS Independent Regional Exposure Timeline" width="76%">
+</p>
+
+<p align="center">
+  <sub><b>Real-silicon capture on a stock Nikon D5100 (135 mm lens, identical linear 14-bit RGGB demosaicing across all frames, no local HDR):</b> during a single 4.5 s lower-half exposure, the upper half independently captures four sharp 0.10 s frames (45× exposure ratio; lower-half median 3598 vs. 3545 ADU conventional control, Δ 1.5%).</sub>
 </p>
 
 ---
 
 ## How It Works
+
+<p align="center">
+  <img src="docs/assets/frelit_architecture.png" alt="FReLIT-CMOS Hardware Command and 14-bit Readout Flow" width="100%">
+</p>
 
 ### 1. Comparing the Two Stock Capture Paths
 

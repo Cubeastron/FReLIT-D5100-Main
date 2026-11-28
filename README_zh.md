@@ -24,12 +24,24 @@
 无需定制传感器芯片、改造电路或刷写机身固件，本项目在实时预览状态下向机身运行内存加载 1.7 KB 控制程序以接管传感器总线，按需下发行带读出与休眠指令，并切换至原厂静态拍照的原生 14-bit 硬件配置，使单颗市售传感器能够并行执行多个独立曝光任务（适用于计算成像、多尺度 HDR 与开放协议科学成像实验）。
 
 <p align="center">
-  <img src="docs/assets/frelit_architecture_zh.png" alt="FReLIT-CMOS 命令自顶向下穿过机内硬件的执行链路" width="100%">
+  <img src="docs/assets/frelit_5050_showcase_zh.png" alt="FReLIT-CMOS 单传感器 50/50 同步双时标原生 14-bit 实拍对照" width="100%">
+</p>
+
+<p align="center">
+  <img src="docs/assets/frelit_5050_loop_zh.gif" alt="FReLIT-CMOS 单传感器同步独立曝光实时演示" width="76%">
+</p>
+
+<p align="center">
+  <sub><b>原厂 Nikon D5100 真机实拍（135 mm 镜头，全图统一 14-bit 线性 RGGB 解拜耳与白平衡，无局部 HDR 合成）：</b>下半 50% 持续执行单次 4.5 s 长曝光期间，上半 50% 同步独立完成 4 帧 0.10 s 清晰定格（曝光比 45 倍；下半长曝中值 3598 vs 常规对照 3545 ADU，偏差 1.5%）。</sub>
 </p>
 
 ---
 
 ## 实现原理
+
+<p align="center">
+  <img src="docs/assets/frelit_architecture_zh.png" alt="FReLIT-CMOS 命令自顶向下穿过机内硬件的执行链路" width="100%">
+</p>
 
 ### 1. 原厂两条拍摄链路的差异
 
