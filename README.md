@@ -72,25 +72,38 @@ On exit, all hardware parameters, interrupts, and RAM buffers are restored verba
 
 ---
 
+## Multi-Logical-Camera Software Stack
+
+Beyond the 1.7 KB RAM timing payload, this repository ships a complete host-side virtualization layer (`alpaca/VirtualCmosAlpaca.exe` + `tools/capture_fits.py`) that splits one USB-connected Nikon D5100 into **two independently controllable logical cameras** over the open **ASCOM Alpaca `ICameraV3`** protocol:
+
+| Logical Device | Default Output (Editable in `build_payload.py`) | Exposure & Gain Control | Typical Role |
+|---|---|---|---|
+| **`camera/0`** (Primary Band) | `4928 × 2912` native 14-bit RGGB (`MaxADU = 16383`) | Independent long exposure (`0.1 s`–`3600 s`), independent analog gain, ROI subframe | Deep-exposure / low-light imaging |
+| **`camera/1`** (Secondary Band) | `2464 × 240` 2×2 binned mono (or `4928 × 240` native 14-bit RGGB via `--raw-guide`) | Independent short exposure (`0.1 s`–`10 s`), independent analog gain, non-blocking readout | Concurrent short-exposure / high-key monitoring |
+
+- **Drop-in Compatibility with Standard Imaging Software**: Exposes standard **ASCOM Alpaca** discovery (`UDP 32227`) and fast binary `ImageBytes` transfers. Any Alpaca-capable capture suite—such as **N.I.N.A.**, **SharpCap**, **ASCOM Diagnostics**, or custom REST/Python clients—discovers both logical cameras automatically with zero custom plugins, allowing two applications (or two camera channels) to operate different regions of the same sensor concurrently over one USB cable.
+- **Standard FITS Workflow (`tools/capture_fits.py`)**: Acquires synchronized frames from both logical cameras with zero third-party capture software dependencies, writing standard unsigned 16-bit FITS (`BITPIX=16`, `BZERO=32768`, `BAYERPAT='RGGB'`) directly readable by **Siril**, **PixInsight**, **ASTAP**, and **DS9**.
+- **Configurable Band Partitioning**: The default build ships a wide-primary / narrow-secondary reference layout; row-band start and height (`WIN_START`, `WIN_H`) can be edited in [firmware/build_payload.py](firmware/build_payload.py) to realize arbitrary ratios such as the 50% / 50% split demonstrated above.
+
+---
+
 ## Quick Start (Windows)
 
-**Prerequisites**: A stock **Nikon D5100 running official Nikon firmware `v1.01`** (mode dial set to `M`, standard USB cable, no SD card or third-party camera drivers needed), Python 3, and built-in Windows `.NET 4.0`. The repository ships with a default dual-band reference profile (row-band coordinates can be freely edited in [firmware/build_payload.py](firmware/build_payload.py)).
+**Prerequisites**: A stock **Nikon D5100 running official Nikon firmware `v1.01`** (mode dial set to `M`, standard USB cable, no SD card or third-party camera drivers needed), Python 3, and built-in Windows `.NET 4.0`.
 
 ```powershell
-# 1. Build the runtime RAM payload (Python 3 stdlib only) and host bridge server
+# 1. Build the runtime RAM payload (Python 3 stdlib only) and multi-camera Alpaca bridge
 python firmware\build_payload.py
 powershell -ExecutionPolicy Bypass -File alpaca\build.ps1
 
-# 2a. Standalone FITS capture CLI: acquire dual-band native 14-bit unsigned FITS (requires numpy: pip install -r requirements.txt)
+# 2a. Standalone FITS capture CLI (requires numpy: pip install -r requirements.txt)
 python tools\capture_fits.py --auto-server --exp 2.0 --gain 100 --guide-count 2 --out captures
 
-# 2b. Or launch the open ASCOM Alpaca dual-channel server for any standard Alpaca client
+# 2b. Or launch the ASCOM Alpaca dual-camera server for N.I.N.A. / SharpCap / any Alpaca client
 .\alpaca\bin\VirtualCmosAlpaca.exe
 ```
 
-- **Standalone FITS CLI (`tools/capture_fits.py`)**: Zero third-party imaging software dependencies; acquires synchronized unsigned 16-bit FITS frames across both bands and reports per-channel quantization and noise statistics.
-- **Open ASCOM Alpaca Interface (`VirtualCmosAlpaca.exe`)**: Exposes two independent `ICameraV3` logical cameras (`UDP 32227` auto-discovery, fast binary `ImageBytes`, ROI subframe): `camera/0` outputs `4928 × 2912` RGGB (`MaxADU = 16383`), and `camera/1` defaults to 2×2 binned `2464 × 240` mono (pass `--raw-guide` for `4928 × 240` raw 14-bit RGGB).
-- **Clean Exit**: Press `Ctrl+C` (or disconnect clients) to automatically restore the D5100 to stock standby (`lv=0`).
+Press `Ctrl+C` (or disconnect all clients) to cleanly restore the D5100 to stock standby (`lv=0`).
 
 ---
 

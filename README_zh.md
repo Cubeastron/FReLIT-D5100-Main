@@ -72,25 +72,38 @@ Nikon D5100 内部由 **EXPEED 2** 主控处理器、**EI-155** 外部定时芯�
 
 ---
 
+## 随仓提供的多逻辑相机与软件适配
+
+除 1.7 KB 机内时序控制程序外，本仓库随附完整的主机端虚拟化软件栈（`alpaca/VirtualCmosAlpaca.exe` 与 `tools/capture_fits.py`），可将单根 USB 连接的原厂 Nikon D5100 拆解为**两台彼此独立的标准 ASCOM Alpaca `ICameraV3` 逻辑相机**：
+
+| 逻辑设备 | 默认输出规格（可在 `build_payload.py` 自由重划） | 曝光与增益控制 | 典型用途 |
+|---|---|---|---|
+| **`camera/0`**（主行带相机） | `4928 × 2912` 原生 14-bit RGGB（`MaxADU = 16383`） | 独立长曝光（`0.1 s`–`3600 s`）、独立模拟增益、ROI 子帧 | 低照度长曝光成像 |
+| **`camera/1`**（次行带相机） | 默认 `2464 × 240` 2×2 合并灰度（加 `--raw-guide` 输出 `4928 × 240` 原生 14-bit RGGB） | 独立短曝光（`0.1 s`–`10 s`）、独立模拟增益、不打断主区积分 | 并发短曝光 / 高亮监测 |
+
+- **即插即用适配典型拍摄软件**：内置 **ASCOM Alpaca** 自动发现（`UDP 32227`）与高速二进制 `ImageBytes` 传输。所有支持 Alpaca 协议的常见拍摄软件（如 **N.I.N.A.**、**SharpCap**、**ASCOM Diagnostics** 及自定义 REST / Python 客户端）均无需额外插件即可自动发现并分别连接两台逻辑相机，允许两个客户端（或双相机通道）经同一根 USB 线并发控制同一颗传感器的不同区域。
+- **开箱即用标准 FITS 采集（`tools/capture_fits.py`）**：零第三方拍摄软件依赖，直接同步采集双逻辑相机图像并保存为标准无符号 16-bit FITS（`BITPIX=16`、`BZERO=32768`、`BAYERPAT='RGGB'`），可直接导入 **Siril**、**PixInsight**、**ASTAP** 与 **DS9** 处理。
+- **行带比例可按需定制**：仓库默认提供“宽主区 + 窄次区”参考配置；可在 [firmware/build_payload.py](firmware/build_payload.py) 中自由修改行带起止与高度（`WIN_START`、`WIN_H`），实现如首页实拍所示的 50% / 50% 等任意分区比例。
+
+---
+
 ## 快速开始（Windows）
 
-**环境要求**：运行尼康官方 `v1.01` 固件的原厂 Nikon D5100（模式拨盘置于 `M` 档，标准 USB 线连接，无需 SD 卡与第三方驱动）、Python 3 与 Windows 自带 `.NET 4.0`。仓库默认附带一套双行带参考配置（行带起止位置可在 [firmware/build_payload.py](firmware/build_payload.py) 中自行修改）。
+**环境要求**：运行尼康官方 `v1.01` 固件的原厂 Nikon D5100（模式拨盘置于 `M` 档，标准 USB 线连接，无需 SD 卡与第三方驱动）、Python 3 与 Windows 自带 `.NET 4.0`。
 
 ```powershell
-# 1. 编译运行期 RAM 载荷（Python 3 标准库）与本地宿主服务
+# 1. 编译运行期 RAM 载荷（Python 3 标准库）与多逻辑相机 Alpaca 桥接服务
 python firmware\build_payload.py
 powershell -ExecutionPolicy Bypass -File alpaca\build.ps1
 
-# 2a. 独立 FITS 实拍 CLI：采集双行带原生 14-bit 无符号 FITS（需 numpy：pip install -r requirements.txt）
+# 2a. 独立 FITS 实拍 CLI（需 numpy：pip install -r requirements.txt）
 python tools\capture_fits.py --auto-server --exp 2.0 --gain 100 --guide-count 2 --out captures
 
-# 2b. 或启动开放 ASCOM Alpaca 双通道服务，供任意标准 Alpaca 客户端连接
+# 2b. 或启动 ASCOM Alpaca 双逻辑相机服务，直接接入 N.I.N.A. / SharpCap 等标准客户端
 .\alpaca\bin\VirtualCmosAlpaca.exe
 ```
 
-- **独立 FITS CLI（`tools/capture_fits.py`）**：零第三方成像软件依赖，同步采集双行带标准无符号 16-bit FITS 并输出各通道量化与底噪统计。
-- **ASCOM Alpaca 开放接口（`VirtualCmosAlpaca.exe`）**：按标准 `ICameraV3` 协议暴露两台独立逻辑相机（UDP `32227` 自动发现、二进制 `ImageBytes` 传输与 ROI 子帧）：`camera/0` 输出 `4928 × 2912` RGGB（`MaxADU = 16383`），`camera/1` 默认 2×2 合并输出 `2464 × 240`（附加 `--raw-guide` 参数输出 `4928 × 240` 原始 14-bit RGGB）。
-- **安全退出**：按 `Ctrl+C` 或断开客户端连接，自动执行还原流程，使机身恢复至原厂待机态（`lv=0`）。
+按 `Ctrl+C` 或断开全部客户端连接后，程序自动执行还原流程，使机身恢复至原厂待机态（`lv=0`）。
 
 ---
 
