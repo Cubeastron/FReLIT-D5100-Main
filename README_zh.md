@@ -85,6 +85,13 @@ Nikon D5100 内部由 **EXPEED 2** 主控处理器、**EI-155** 外部定时芯�
 - **开箱即用标准 FITS 采集（`tools/capture_fits.py`）**：零第三方拍摄软件依赖，直接同步采集双逻辑相机图像并保存为标准无符号 16-bit FITS（`BITPIX=16`、`BZERO=32768`、`BAYERPAT='RGGB'`），可直接导入 **Siril**、**PixInsight**、**ASTAP** 与 **DS9** 处理。
 - **行带比例可按需定制**：仓库默认提供“宽主区 + 窄次区”参考配置；可在 [firmware/build_payload.py](firmware/build_payload.py) 中自由修改行带起止与高度（`WIN_START`、`WIN_H`），实现如首页实拍所示的 50% / 50% 等任意分区比例。
 
+<p align="center">
+  <img src="docs/assets/nina_dual_5050_concurrent.gif" alt="两个独立 N.I.N.A. 实例通过单根 USB 与 ASCOM Alpaca 并发驱动一台 50/50 拆分的原厂 Nikon D5100" width="960"/>
+</p>
+<p align="center"><sub>
+  实机录屏演示（2 倍速）：两个独立的 <b>N.I.N.A. 3.2</b> 实例经单根 USB 线与 ASCOM Alpaca 并发接入同一台原厂 Nikon D5100（50% / 50% 均分，各 <code>4928 × 1552</code> 原生 14-bit RGGB）。左侧实例对下半幅执行连续 <b>6.0 s</b> 长曝光（最终完整呈现 180° 6 秒时钟扇面与贯通金色光轨）期间，右侧实例对上半幅持续 <b>0.2 s</b> 连拍，不间断交付 3 帧锐利短曝光画面，彼此互不打断。
+</sub></p>
+
 ---
 
 ## 快速开始（Windows）

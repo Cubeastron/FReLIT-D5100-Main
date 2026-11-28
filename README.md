@@ -85,6 +85,13 @@ Beyond the 1.7 KB RAM timing payload, this repository ships a complete host-side
 - **Standard FITS Workflow (`tools/capture_fits.py`)**: Acquires synchronized frames from both logical cameras with zero third-party capture software dependencies, writing standard unsigned 16-bit FITS (`BITPIX=16`, `BZERO=32768`, `BAYERPAT='RGGB'`) directly readable by **Siril**, **PixInsight**, **ASTAP**, and **DS9**.
 - **Configurable Band Partitioning**: The default build ships a wide-primary / narrow-secondary reference layout; row-band start and height (`WIN_START`, `WIN_H`) can be edited in [firmware/build_payload.py](firmware/build_payload.py) to realize arbitrary ratios such as the 50% / 50% split demonstrated above.
 
+<p align="center">
+  <img src="docs/assets/nina_dual_5050_concurrent.gif" alt="Two independent N.I.N.A. instances concurrently driving one stock Nikon D5100 split 50/50 into two 4928x1552 14-bit Alpaca logical cameras" width="960"/>
+</p>
+<p align="center"><sub>
+  Live screen capture (2× speed) of two independent <b>N.I.N.A. 3.2</b> instances connected to one stock Nikon D5100 over a single USB cable via ASCOM Alpaca (50% / 50% split, <code>4928 × 1552</code> native 14-bit RGGB each). While the left instance integrates an unbroken <b>6.0 s</b> exposure on the bottom half (revealing the full 180° 6 s clock wedge and continuous golden sweep), the right instance continuously loops <b>0.2 s</b> exposures on the top half—delivering 3 independent crisp frames during the 6 s integration with zero disruption.
+</sub></p>
+
 ---
 
 ## Quick Start (Windows)
