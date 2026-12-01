@@ -74,14 +74,15 @@ Nikon D5100 内部由 **EXPEED 2** 主控处理器、**EI-155** 外部定时芯�
 
 ## 随仓提供的多逻辑相机与软件适配
 
-除 1.7 KB 机内时序控制程序外，本仓库随附完整的主机端虚拟化软件栈（`alpaca/VirtualCmosAlpaca.exe` 与 `tools/capture_fits.py`），可将单根 USB 连接的原厂 Nikon D5100 拆解为**两台彼此独立的标准 ASCOM Alpaca `ICameraV3` 逻辑相机**：
+除 1.7 KB 机内时序控制程序外，本仓库随附覆盖 **Windows（ASCOM Alpaca）** 与 **Linux（原生 `libusb-1.0` + `INDI 2.0`）** 的完整主机端虚拟化软件栈，可将单根 USB 连接的原厂 Nikon D5100 拆解为**两台彼此独立的标准逻辑相机**：
 
 | 逻辑设备 | 默认输出规格（可在 `build_payload.py` 自由重划） | 曝光与增益控制 | 典型用途 |
 |---|---|---|---|
-| **`camera/0`**（主行带相机） | `4928 × 2912` 原生 14-bit RGGB（`MaxADU = 16383`） | 独立长曝光（`0.1 s`–`3600 s`）、独立模拟增益、ROI 子帧 | 低照度长曝光成像 |
-| **`camera/1`**（次行带相机） | 默认 `2464 × 240` 2×2 合并灰度（加 `--raw-guide` 输出 `4928 × 240` 原生 14-bit RGGB） | 独立短曝光（`0.1 s`–`10 s`）、独立模拟增益、不打断主区积分 | 并发短曝光 / 高亮监测 |
+| **主行带相机**（`camera/0` / `FReLIT D5100 Main`） | `4928 × 2912` 原生 14-bit RGGB（`MaxADU = 16383`） | 独立长曝光（`0.1 s`–`3600 s`）、独立模拟增益、ROI 子帧 | 低照度长曝光成像 |
+| **次行带相机**（`camera/1` / `FReLIT D5100 Guide`） | 默认 `2464 × 240` 2×2 合并灰度（加 `--raw-guide` 或 `FRELIT_RAW_GUIDE=1` 输出 `4928 × 240` 原生 14-bit RGGB） | 独立短曝光（`0.1 s`–`10 s`）、独立模拟增益、不打断主区积分 | 并发短曝光 / 导星 / 高亮监测 |
 
-- **即插即用适配典型拍摄软件**：内置 **ASCOM Alpaca** 自动发现（`UDP 32227`）与高速二进制 `ImageBytes` 传输。所有支持 Alpaca 协议的常见拍摄软件（如 **N.I.N.A.**、**SharpCap**、**ASCOM Diagnostics** 及自定义 REST / Python 客户端）均无需额外插件即可自动发现并分别连接两台逻辑相机，允许两个客户端（或双相机通道）经同一根 USB 线并发控制同一颗传感器的不同区域。
+- **Windows ASCOM Alpaca（`alpaca/VirtualCmosAlpaca.exe`）**：内置标准 **ASCOM Alpaca `ICameraV3`** 自动发现（`UDP 32227`）与高速二进制 `ImageBytes` 传输。支持 Alpaca 协议的常见拍摄软件（如 **N.I.N.A.**、**SharpCap**、**ASCOM Diagnostics** 及自定义 REST / Python 客户端）均无需额外插件即可自动发现并并发连接两台逻辑相机。
+- **Linux 原生 `libusb-1.0` + INDI 驱动（`indi/indi_frelit_d5100`）**：独立 C++17 USB PTP/MTP 控制器与多设备 `INDI::CCD` 驱动（不依赖 `gphoto2`），同时暴露 `FReLIT D5100 Main` 与 `FReLIT D5100 Guide` 两路标准相机。可直接接入 **KStars/Ekos**、**PHD2**、**CCDciel** 及 **QHY QUARCS** 等开源 Linux 天文盒子（已完成实机 D5100 + QUARCS 官方手机端双相机同步绑定与 14-bit FITS 并发实拍验证）。详见 [indi/README.md](indi/README.md)。
 - **开箱即用标准 FITS 采集（`tools/capture_fits.py`）**：零第三方拍摄软件依赖，直接同步采集双逻辑相机图像并保存为标准无符号 16-bit FITS（`BITPIX=16`、`BZERO=32768`、`BAYERPAT='RGGB'`），可直接导入 **Siril**、**PixInsight**、**ASTAP** 与 **DS9** 处理。
 - **行带比例可按需定制**：仓库默认提供“宽主区 + 窄次区”参考配置；可在 [firmware/build_payload.py](firmware/build_payload.py) 中自由修改行带起止与高度（`WIN_START`、`WIN_H`），实现如首页实拍所示的 50% / 50% 等任意分区比例。
 
@@ -89,14 +90,26 @@ Nikon D5100 内部由 **EXPEED 2** 主控处理器、**EI-155** 外部定时芯�
   <img src="docs/assets/nina_dual_5050_concurrent.gif" alt="两个独立 N.I.N.A. 实例通过单根 USB 与 ASCOM Alpaca 并发驱动一台 50/50 拆分的原厂 Nikon D5100" width="960"/>
 </p>
 <p align="center"><sub>
-  实机录屏演示（2 倍速）：两个独立的 <b>N.I.N.A. 3.2</b> 实例经单根 USB 线与 ASCOM Alpaca 并发接入同一台原厂 Nikon D5100（50% / 50% 均分，各 <code>4928 × 1552</code> 原生 14-bit RGGB）。左侧实例对下半幅执行连续 <b>6.0 s</b> 长曝光（最终完整呈现 180° 6 秒时钟扇面与贯通金色光轨）期间，右侧实例对上半幅持续 <b>0.2 s</b> 连拍，不间断交付 3 帧锐利短曝光画面，彼此互不打断。
+  <b>Windows ASCOM Alpaca 实机录屏（2 倍速）：</b>两个独立的 <b>N.I.N.A. 3.2</b> 实例经单根 USB 线并发接入同一台原厂 Nikon D5100（50% / 50% 均分，各 <code>4928 × 1552</code> 原生 14-bit RGGB）。左侧实例对下半幅执行连续 <b>6.0 s</b> 长曝光（最终完整呈现 180° 6 秒时钟扇面与贯通金色光轨）期间，右侧实例对上半幅持续 <b>0.2 s</b> 连拍，不间断交付 3 帧锐利短曝光画面，彼此互不打断。
+</sub></p>
+
+<p align="center">
+  <img src="docs/assets/quarcs_mobile_dual_binding.png" alt="QHY QUARCS 官方手机端将单台原厂 Nikon D5100 同时绑定为主摄与导星相机" width="49%"/>
+  <img src="docs/assets/quarcs_mobile_dual_connected.png" alt="QHY QUARCS 官方手机端星空主界面同步连接 FReLIT D5100 Main 与 FReLIT D5100 Guide" width="49%"/>
+</p>
+<p align="center"><sub>
+  <b>Linux 原生 INDI + 开源天文盒子实机验证：</b>QHY <b>QUARCS</b> 官方手机端经 <code>indi_frelit_d5100</code> 接入单台原厂 Nikon D5100，零改 QUARCS 源码即可同时识别并绑定 <code>MainCamera: FReLIT D5100 Main</code> 与 <code>Guider: FReLIT D5100 Guide</code> 两台独立相机。
 </sub></p>
 
 ---
 
-## 快速开始（Windows）
+## 快速开始
 
-**环境要求**：运行尼康官方 `v1.01` 固件的原厂 Nikon D5100（模式拨盘置于 `M` 档，标准 USB 线连接，无需 SD 卡与第三方驱动）、Python 3 与 Windows 自带 `.NET 4.0`。
+**硬件前提**：运行尼康官方 `v1.01` 固件的原厂 Nikon D5100（模式拨盘置于 `M` 档，标准 USB 线连接，无需 SD 卡与第三方驱动）。
+
+### Windows（ASCOM Alpaca / 独立 FITS CLI）
+
+需 Python 3 与 Windows 自带 `.NET 4.0`：
 
 ```powershell
 # 1. 编译运行期 RAM 载荷（Python 3 标准库）与多逻辑相机 Alpaca 桥接服务
@@ -110,6 +123,23 @@ python tools\capture_fits.py --auto-server --exp 2.0 --gain 100 --guide-count 2 
 .\alpaca\bin\VirtualCmosAlpaca.exe
 ```
 
+### Linux（原生 `libusb-1.0` + INDI / QUARCS / Ekos）
+
+```bash
+# 1. 编译运行期 RAM 载荷与原生 C++17 libusb + INDI 驱动
+python3 firmware/build_payload.py
+make -C indi && sudo make -C indi install
+
+# 2. 安装 udev 权限规则与 INDI 驱动清单（自定义 INDI_PREFIX 详见 indi/README.md）
+sudo install -m 0644 indi/99-frelit-d5100.rules /etc/udev/rules.d/
+sudo install -m 0644 indi/indi_frelit_d5100.xml /usr/share/indi/
+sudo udevadm control --reload-rules && sudo udevadm trigger
+
+# 3. 实机自检或经 indiserver / KStars / QUARCS 启动
+./indi/d5100_libusb_test --live
+indiserver -v indi_frelit_d5100
+```
+
 按 `Ctrl+C` 或断开全部客户端连接后，程序自动执行还原流程，使机身恢复至原厂待机态（`lv=0`）。
 
 ---
@@ -120,6 +150,7 @@ python tools\capture_fits.py --auto-server --exp 2.0 --gain 100 --guide-count 2 
 frelit-cmos/
 ├── firmware/    # 独立汇编器、确定性 14-bit 载荷构建器与已验证的运行期载荷
 ├── alpaca/      # 单进程 Windows WPD USB 桥 + ASCOM Alpaca ICameraV3 服务与零 SDK 编译脚本
+├── indi/        # 原生 Linux libusb-1.0 PTP/MTP 控制器 + INDI 2.0 双相机驱动（支持 KStars/Ekos/QUARCS）
 ├── tools/       # 零第三方依赖的原生 14-bit FITS 实拍与质检 CLI
 ├── docs/        # 单页硬件契约（hardware-contract.md）、实测对比笔记与架构图
 ├── tests/       # 离线单测（载荷哈希 / FITS 往返）与双通道并发验证脚本（--mock / --live）
@@ -137,7 +168,7 @@ python tests\verify_alpaca_live.py --live      # 真机双行带并发曝光 + R
 ## 范围与路线图
 
 - **物理边界**：属于行带级破坏性滚动窗口读出（非无损读出 NDR），读出某一行带即重置该行带电荷；保留与原厂 14-bit Still NEF 一致的硬件黑电平扣除（约 600 ADU）；当前仅验证原厂 Nikon D5100 `v1.01b`（连接前强制校验固件指纹，不匹配即中止）。
-- **后续计划**：跨平台 `libusb` / Linux **INDI** 宿主端；运行期动态传入任意行带坐标；可选未截断正黑电平基底开关；向同平台 Sony IMX071 / EXPEED 2 机身（如 Nikon D7000）泛化。
+- **后续计划**：运行期动态传入任意行带坐标（免重编载荷切换分区比例）；可选未截断正黑电平基底开关；向同平台 Sony IMX071 / EXPEED 2 机身（如 Nikon D7000）泛化。
 
 ---
 

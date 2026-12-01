@@ -1,5 +1,7 @@
 __pycache__/
 *.pyc
 alpaca/bin/
+indi/d5100_libusb_test
+indi/indi_frelit_d5100
 captures/
 *.fits

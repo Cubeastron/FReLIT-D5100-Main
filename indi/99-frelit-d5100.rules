@@ -1,0 +1,2 @@
+# Allow non-root access to Nikon D5100 (USB PTP/MTP) for FReLIT-CMOS libusb / INDI driver
+SUBSYSTEM=="usb", ATTR{idVendor}=="04b0", ATTR{idProduct}=="0429", MODE="0666"
