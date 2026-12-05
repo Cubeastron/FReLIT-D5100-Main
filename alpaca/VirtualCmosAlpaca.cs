@@ -1,8 +1,6 @@
-// VirtualCMOS D5100 — Standalone ASCOM Alpaca Dual-Camera Server (N.I.N.A. + PHD2 + SharpCap)
-// Exposes one USB-connected Nikon D5100 (Sony IMX071, v1.01b) as TWO native 14-bit ICameraV3 Alpaca devices:
-//   - camera/0: VirtualCMOS D5100 Main (14-bit)  -> 4928 x 2912 RGGB, 4.78 um, MaxADU=16383, PS06 zero-glow long exposure
-//   - camera/1: VirtualCMOS D5100 Guide (14-bit) -> 2464 x 240 Mono 2x2 (9.56 um, default) or 4928 x 240 RGGB (--raw-guide)
-// Implements: UDP 32227 discovery, /management/*, /api/v1/camera/{0|1}/*, fast binary application/imagebytes (UInt16 wire / Int32 array).
+// VirtualCMOS D5100 — standalone ASCOM Alpaca server for one full-frame 14-bit RGGB camera.
+// USB-connected Nikon D5100 (Sony IMX071, v1.01b): camera/0, 4928 x 3264, 4.78 um, MaxADU=16383.
+// Supports UDP discovery, Alpaca ICameraV3, and binary ImageBytes.
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -27,18 +25,15 @@ public static class VirtualCmosAlpaca {
     const uint PAYLOAD_SIZE = 0x700U;
     const uint TRIGGER_ADDR = 0x8FF6DBACU;
     const uint PARAM_BASE   = 0x8FECC1FCU;
-    const uint GUIDE_BUF    = 0xE5DB1000U;
     const uint MAIN_BUF     = 0xE7CEC000U;
     const uint MBOX_ADDR    = 0xEF560000U;
 
-    const uint RAW_WIDTH    = 4992U;
-    const uint RAW_STRIDE16 = 9984U; // 4992 * 2 bytes (14-bit Big-Endian uint16)
-    const uint MAIN_ROW0    = 368U;
-    const int  MAIN_WIDTH   = 4928;
-    const int  MAIN_HEIGHT  = 2912;
-    const int  GUIDE_ROWS   = 240;
-    const int  GUIDE_PAD_Y  = 60;
-    const uint GUIDE_FM     = 10U;   // verified ~20ms s2 settle -> ~100ms total 14-bit Guide readout
+    const uint RAW_STRIDE16 = 4992U * 2U; // Full DMA row, big-endian uint16.
+    // Match the stock D5100 image area in the full RAW buffer. Both origins preserve RGGB phase.
+    const int MAIN_COL0 = 8;
+    const int MAIN_ROW0 = 8;
+    const int MAIN_WIDTH = 4928;
+    const int MAIN_HEIGHT = 3264;
 
     // ---- ASCOM Alpaca Error Codes ----
     const int ERR_NOT_IMPL  = 0x400;
@@ -56,7 +51,6 @@ public static class VirtualCmosAlpaca {
     static volatile bool g_running = true;
     static int g_serverTxId = 0;
     static bool g_mockMode = false;
-    static bool g_rawGuide = false;
     static int g_port = 11111;
     static string g_bindIp = "127.0.0.1";
     static string g_payloadPath = null;
@@ -66,16 +60,13 @@ public static class VirtualCmosAlpaca {
         Console.Out.Flush();
     }
 
-    // ---- Per-camera logical state (Main = 0, Guide = 1) ----
+    // ---- Logical camera state ----
     class CameraState {
-        public readonly int Id;
-        public readonly bool IsMain;
         public readonly string Name;
         public readonly string UniqueId;
         public readonly int Width;
         public readonly int Height;
         public readonly double PixelUm;
-        public readonly int SensorType; // 0 = Mono, 2 = RGGB
         public readonly int MaxAdu;
         public readonly double MinExpSec;
         public readonly double MaxExpSec;
@@ -105,32 +96,16 @@ public static class VirtualCmosAlpaca {
         public ushort[] FrameData;
         public int FrameW, FrameH;
 
-        public CameraState(int id, bool isMain, bool rawGuide) {
-            Id = id;
-            IsMain = isMain;
-            if (isMain) {
-                Name = "VirtualCMOS D5100 Main (14-bit)";
-                UniqueId = "vcmos-d5100-main-0001";
-                Width = MAIN_WIDTH;
-                Height = MAIN_HEIGHT;
-                PixelUm = 4.78;
-                SensorType = 2; // RGGB
-                MaxAdu = 16383;
-                MinExpSec = 0.1;
-                MaxExpSec = 3600.0;
-                Gain = 100;
-            } else {
-                Name = rawGuide ? "VirtualCMOS D5100 Guide RGGB (14-bit)" : "VirtualCMOS D5100 Guide (14-bit)";
-                UniqueId = "vcmos-d5100-guide-0002";
-                Width = rawGuide ? MAIN_WIDTH : (MAIN_WIDTH / 2);
-                Height = rawGuide ? GUIDE_ROWS : (GUIDE_ROWS / 2 + 2 * GUIDE_PAD_Y);
-                PixelUm = rawGuide ? 4.78 : 9.56;
-                SensorType = rawGuide ? 2 : 0;
-                MaxAdu = rawGuide ? 16383 : 65535;
-                MinExpSec = 0.1;
-                MaxExpSec = 10.0;
-                Gain = 200;
-            }
+        public CameraState() {
+            Name = "VirtualCMOS D5100 Main (14-bit)";
+            UniqueId = "vcmos-d5100-main-0001";
+            Width = MAIN_WIDTH;
+            Height = MAIN_HEIGHT;
+            PixelUm = 4.78;
+            MaxAdu = 16383;
+            MinExpSec = 0.1;
+            MaxExpSec = 3600.0;
+            Gain = 100;
             NumX = Width;
             NumY = Height;
         }
@@ -149,7 +124,7 @@ public static class VirtualCmosAlpaca {
         }
     }
 
-    static CameraState[] g_cams;
+    static readonly CameraState g_main = new CameraState();
     static readonly Stopwatch g_clock = Stopwatch.StartNew();
     static long NowMs() { return g_clock.ElapsedMilliseconds; }
 
@@ -295,8 +270,7 @@ public static class VirtualCmosAlpaca {
             for (int i = 0; i < 8; i++) res[i] = Big32(st, 4 * i);
             if (res[0] == 2U) throw new InvalidDataException("Mailbox ERR state=2 cmd=" + cmd);
             double tempC = ThermToC(res[6]);
-            g_cams[0].CcdTempC = tempC;
-            g_cams[1].CcdTempC = tempC;
+            g_main.CcdTempC = tempC;
             return res;
         }
 
@@ -369,7 +343,8 @@ public static class VirtualCmosAlpaca {
                 MemWrite(cam, PAYLOAD_ADDR, payload);
                 if (Sha256Hex(MemRead(cam, PAYLOAD_ADDR, PAYLOAD_SIZE)) != payloadSha) throw new InvalidDataException("Payload verify mismatch");
 
-                uint[] st = ExecMbox(1, 1, GainToApgc(g_cams[1].Gain), GainToApgc(g_cams[0].Gain));
+                uint gain = GainToApgc(g_main.Gain);
+                uint[] st = ExecMbox(1, 1, gain, gain);
                 residentActive = true;
                 IsOpen = true;
                 Log(String.Format("[hw] Nikon D5100 native 14-bit MODE 0 READY (dt={0}ms, temp={1:F1}C, mirrorHold={2}s)",
@@ -418,18 +393,18 @@ public static class VirtualCmosAlpaca {
         }
 
         public ushort[] ReadMainFrame(int startX, int startY, int numX, int numY, int bin) {
-            if (g_mockMode) return MakeMockFrame(numX, numY, true, g_cams[0].LastDurationSec);
+            if (g_mockMode) return MakeMockFrame(numX, numY, g_main.LastDurationSec);
             int rawRowStart = startY * bin;
             int rawRowCount = numY * bin;
             if (rawRowStart + rawRowCount > MAIN_HEIGHT) rawRowCount = MAIN_HEIGHT - rawRowStart;
-            byte[] raw = MemRead(cam, MAIN_BUF + (MAIN_ROW0 + (uint)rawRowStart) * RAW_STRIDE16, (uint)rawRowCount * RAW_STRIDE16);
+            byte[] raw = MemRead(cam, MAIN_BUF + (uint)(MAIN_ROW0 + rawRowStart) * RAW_STRIDE16, (uint)rawRowCount * RAW_STRIDE16);
             var dst = new ushort[numX * numY];
             if (bin == 1) {
                 for (int y = 0; y < numY; y++) {
                     int rowOff = y * (int)RAW_STRIDE16;
                     int dstOff = y * numX;
                     for (int x = 0; x < numX; x++) {
-                        int sx = startX + x;
+                        int sx = MAIN_COL0 + startX + x;
                         int p = ((raw[rowOff + 2 * sx] << 8) | raw[rowOff + 2 * sx + 1]) & 0x3FFF;
                         dst[dstOff + x] = (ushort)p;
                     }
@@ -441,7 +416,7 @@ public static class VirtualCmosAlpaca {
                     int r1 = (2 * y + 1) * (int)RAW_STRIDE16;
                     int dstOff = y * numX;
                     for (int x = 0; x < numX; x++) {
-                        int sx = (startX + x) * 2;
+                        int sx = MAIN_COL0 + (startX + x) * bin;
                         int p00 = ((raw[r0 + 2 * sx] << 8) | raw[r0 + 2 * sx + 1]) & 0x3FFF;
                         int p01 = ((raw[r0 + 2 * sx + 2] << 8) | raw[r0 + 2 * sx + 3]) & 0x3FFF;
                         int p10 = ((raw[r1 + 2 * sx] << 8) | raw[r1 + 2 * sx + 1]) & 0x3FFF;
@@ -453,92 +428,17 @@ public static class VirtualCmosAlpaca {
             return dst;
         }
 
-        public ushort[] ReadGuideFrame(int startX, int startY, int numX, int numY) {
-            if (g_mockMode) return MakeMockFrame(numX, numY, false, g_cams[1].LastDurationSec);
-            byte[] raw = MemRead(cam, GUIDE_BUF, (uint)GUIDE_ROWS * RAW_STRIDE16);
-            ushort[] full;
-            int fullW = g_cams[1].Width;
-            int fullH = g_cams[1].Height;
-            if (g_rawGuide) {
-                full = new ushort[fullW * fullH];
-                for (int y = 0; y < fullH; y++) {
-                    int rowOff = y * (int)RAW_STRIDE16;
-                    int dstOff = y * fullW;
-                    for (int x = 0; x < fullW; x++) {
-                        full[dstOff + x] = (ushort)(((raw[rowOff + 2 * x] << 8) | raw[rowOff + 2 * x + 1]) & 0x3FFF);
-                    }
-                }
-            } else {
-                // 2x2 sum of native 14-bit Bayer -> 2464 x 120 active (0..65532) + 60px top/bottom median+MAD guard bands
-                int actH = GUIDE_ROWS / 2; // 120
-                full = new ushort[fullW * fullH];
-                var hist = new int[4096];
-                int histTotal = 0;
-                for (int y = 0; y < actH; y++) {
-                    int r0 = (2 * y) * (int)RAW_STRIDE16;
-                    int r1 = (2 * y + 1) * (int)RAW_STRIDE16;
-                    int dstOff = (GUIDE_PAD_Y + y) * fullW;
-                    for (int x = 0; x < fullW; x++) {
-                        int sx = 2 * x;
-                        int s = (((raw[r0 + 2 * sx] << 8) | raw[r0 + 2 * sx + 1]) & 0x3FFF)
-                              + (((raw[r0 + 2 * sx + 2] << 8) | raw[r0 + 2 * sx + 3]) & 0x3FFF)
-                              + (((raw[r1 + 2 * sx] << 8) | raw[r1 + 2 * sx + 1]) & 0x3FFF)
-                              + (((raw[r1 + 2 * sx + 2] << 8) | raw[r1 + 2 * sx + 3]) & 0x3FFF);
-                        ushort v = (s > 65535) ? (ushort)65535 : (ushort)s;
-                        full[dstOff + x] = v;
-                        if (y >= 16 && y < actH - 4 && (x & 7) == 0) {
-                            hist[v >> 4]++;
-                            histTotal++;
-                        }
-                    }
-                }
-                int bg12 = 30, mad12 = 4;
-                if (histTotal > 0) {
-                    int half = histTotal / 2, acc = 0;
-                    for (int b = 0; b < 4096; b++) { acc += hist[b]; if (acc >= half) { bg12 = b; break; } }
-                    int madAcc = hist[bg12];
-                    for (int d = 1; d < 2048 && madAcc < half; d++) {
-                        if (bg12 >= d) madAcc += hist[bg12 - d];
-                        if (bg12 + d < 4096) madAcc += hist[bg12 + d];
-                        mad12 = d;
-                    }
-                    if (mad12 < 1) mad12 = 1;
-                }
-                int bg = bg12 << 4, mad = mad12 << 4;
-                uint rng = (uint)(NowMs() ^ 0x9E3779B9L);
-                for (int y = 0; y < GUIDE_PAD_Y; y++) {
-                    int topOff = y * fullW;
-                    int botOff = (GUIDE_PAD_Y + actH + y) * fullW;
-                    for (int x = 0; x < fullW; x++) {
-                        rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
-                        int s1 = (int)((rng & 0xFF) + ((rng >> 8) & 0xFF) + ((rng >> 16) & 0xFF) + ((rng >> 24) & 0xFF)) - 510;
-                        rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
-                        int s2 = (int)((rng & 0xFF) + ((rng >> 8) & 0xFF) + ((rng >> 16) & 0xFF) + ((rng >> 24) & 0xFF)) - 510;
-                        int v1 = bg + (s1 * mad) / 99;
-                        int v2 = bg + (s2 * mad) / 99;
-                        full[topOff + x] = (ushort)(v1 < 0 ? 0 : (v1 > 65535 ? 65535 : v1));
-                        full[botOff + x] = (ushort)(v2 < 0 ? 0 : (v2 > 65535 ? 65535 : v2));
-                    }
-                }
-            }
-            if (startX == 0 && startY == 0 && numX == fullW && numY == fullH) return full;
-            var sub = new ushort[numX * numY];
-            for (int y = 0; y < numY; y++) Array.Copy(full, (startY + y) * fullW + startX, sub, y * numX, numX);
-            return sub;
-        }
-
-        static ushort[] MakeMockFrame(int w, int h, bool isMain, double durSec) {
+        static ushort[] MakeMockFrame(int w, int h, double durSec) {
             var buf = new ushort[w * h];
-            int bg = isMain ? (int)Math.Min(12000, 400 + durSec * 250) : (int)Math.Min(40000, 1200 + durSec * 600);
-            uint rng = (uint)(NowMs() ^ (isMain ? 0x12345678L : 0x87654321L));
+            int bg = (int)Math.Min(12000, 400 + durSec * 250);
+            uint rng = (uint)(NowMs() ^ 0x12345678L);
             for (int i = 0; i < buf.Length; i++) {
                 rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
                 int v = bg + (int)(rng & 31) - 16;
-                buf[i] = (ushort)(v < 0 ? 0 : (isMain ? Math.Min(15800, v) : Math.Min(65535, v)));
+                buf[i] = (ushort)Math.Max(0, Math.Min(15800, v));
             }
-            // Inject 3 synthetic Gaussian stars for N.I.N.A./PHD2 verification
-            int[,] stars = isMain ? new int[,] { { w / 2, h / 2, 14500 }, { w / 3, h / 3, 9800 }, { 2 * w / 3, 2 * h / 3, 12200 } }
-                                  : new int[,] { { w / 2, h / 2, 52000 }, { w / 4, h / 2, 34000 }, { 3 * w / 4, h / 2, 41000 } };
+            // Inject three synthetic Gaussian stars for imaging and autofocus tests.
+            int[,] stars = { { w / 2, h / 2, 14500 }, { w / 3, h / 3, 9800 }, { 2 * w / 3, 2 * h / 3, 12200 } };
             for (int k = 0; k < 3; k++) {
                 int cx = stars[k, 0], cy = stars[k, 1], amp = stars[k, 2];
                 for (int dy = -6; dy <= 6; dy++) {
@@ -547,7 +447,7 @@ public static class VirtualCmosAlpaca {
                         int x = cx + dx; if (x < 0 || x >= w) continue;
                         int add = (int)(amp * Math.Exp(-(dx * dx + dy * dy) / 6.0));
                         int nv = buf[y * w + x] + add;
-                        buf[y * w + x] = (ushort)(isMain ? Math.Min(15800, nv) : Math.Min(65535, nv));
+                        buf[y * w + x] = (ushort)Math.Min(15800, nv);
                     }
                 }
             }
@@ -564,9 +464,6 @@ public static class VirtualCmosAlpaca {
 
     static void HardwareLoop() {
         long lastHbMs = NowMs();
-        long guideResetStartMs = NowMs();
-        bool guideArmed = false;
-        long guideReadStartMs = 0;
         bool mainActive = false;
         long mainEndMs = 0;
 
@@ -575,14 +472,11 @@ public static class VirtualCmosAlpaca {
             if (g_wantHwOpen && !g_hw.IsOpen) {
                 g_hwOpenResult = g_hw.Open();
                 lastHbMs = NowMs();
-                guideResetStartMs = lastHbMs;
-                guideArmed = false;
                 mainActive = false;
                 g_hwConnDone.Set();
                 if (!g_hwOpenResult) { g_wantHwOpen = false; continue; }
             } else if (!g_wantHwOpen && g_hw.IsOpen) {
                 g_hw.Close();
-                guideArmed = false;
                 mainActive = false;
                 g_hwConnDone.Set();
                 continue;
@@ -592,7 +486,7 @@ public static class VirtualCmosAlpaca {
                 continue;
             }
 
-            CameraState main = g_cams[0], guide = g_cams[1];
+            CameraState main = g_main;
             long now = NowMs();
 
             try {
@@ -622,11 +516,9 @@ public static class VirtualCmosAlpaca {
                     }
                 }
                 if (startMain) {
-                    long tm0 = NowMs();
-                    if (!g_mockMode) g_hw.ExecMbox(6, 1, GainToApgc(guide.Gain), GainToApgc(mainGain));
+                    uint gain = GainToApgc(mainGain);
+                    if (!g_mockMode) g_hw.ExecMbox(6, 1, gain, gain);
                     now = NowMs();
-                    guideResetStartMs = tm0;
-                    guideArmed = false;
                     lastHbMs = now;
                     mainActive = true;
                     mainEndMs = now + (long)Math.Round(mainDur * 1000.0);
@@ -643,20 +535,16 @@ public static class VirtualCmosAlpaca {
                 // 3. Finish Main exposure when due (highest priority!)
                 now = NowMs();
                 if (mainActive && now >= mainEndMs) {
-                    int sx, sy, nx, ny, bn, mg, gg;
+                    int sx, sy, nx, ny, bn, mg;
                     lock (main.Sync) {
                         main.State = STATE_READING;
                         sx = main.CaptureStartX; sy = main.CaptureStartY;
                         nx = main.CaptureNumX; ny = main.CaptureNumY; bn = main.CaptureBin;
                         mg = main.Gain;
                     }
-                    lock (guide.Sync) { gg = guide.Gain; }
+                    uint gain = GainToApgc(mg);
                     long t0 = NowMs();
-                    if (!g_mockMode) g_hw.ExecMbox(3, 1, GainToApgc(gg), GainToApgc(mg));
-                    // CMD 3 resets the full sensor (including Zone 1); invalidate Guide arming BEFORE USB download
-                    // so any queued Guide request cleanly flushes Zone 1 instead of leaking ReadMainFrame download time.
-                    guideResetStartMs = t0;
-                    guideArmed = false;
+                    if (!g_mockMode) g_hw.ExecMbox(3, 1, gain, gain);
                     lock (main.Sync) { main.State = STATE_DOWNLOAD; }
                     ushort[] frame = g_hw.ReadMainFrame(sx, sy, nx, ny, bn);
                     long dt = NowMs() - t0;
@@ -673,92 +561,9 @@ public static class VirtualCmosAlpaca {
                     continue;
                 }
 
-                // 4. Service Guide exposure (independent 14-bit Zone 1 readout without touching Main!)
-                bool wantGuide = false;
-                double guideDur = 0;
-                int gGain = 0, gsx = 0, gsy = 0, gnx = 0, gny = 0;
-                lock (guide.Sync) {
-                    if (guide.AbortReq) {
-                        guide.AbortReq = false;
-                        guide.ReqPending = false;
-                        guideArmed = false;
-                        guide.State = STATE_IDLE;
-                    } else if (guide.ReqPending) {
-                        wantGuide = true;
-                        guideDur = guide.ReqDurationSec;
-                        gGain = guide.Gain;
-                        gsx = guide.CaptureStartX; gsy = guide.CaptureStartY;
-                        gnx = guide.CaptureNumX; gny = guide.CaptureNumY;
-                        if (guide.State == STATE_IDLE) {
-                            guide.State = STATE_EXPOSING;
-                            guide.ImageReady = false;
-                            guide.LastStartUtc = DateTime.UtcNow;
-                            guide.LastDurationSec = guideDur;
-                            guide.ExpStartMs = now;
-                            guide.ExpEndMs = now + (long)Math.Round(guideDur * 1000.0);
-                            guideArmed = false;
-                        }
-                    }
-                }
-                if (wantGuide) {
-                    long gExpMs = (long)Math.Round(guideDur * 1000.0);
-                    if (!guideArmed) {
-                        // Defer arming if Main will finish and reset the full sensor before this Guide frame completes.
-                        bool mainWouldClobber = mainActive && (mainEndMs - now) < gExpMs + 150L;
-                        if (!mainWouldClobber) {
-                            // Always flush ONLY Zone 1 at t=0 of each Guide request so pre-request idle/USB time
-                            // never leaks into integration. Because Call #1 (flush) and Call #2 (readout) execute the
-                            // identical pre-SSBRK path, scheduling Call #2 at (tf0 + gExpMs) yields exact row-to-row
-                            // physical integration = (tr0 - tf0) = gExpMs regardless of window height / DMA guard delay.
-                            long tf0 = NowMs();
-                            if (!g_mockMode) g_hw.ExecMbox(2, 1, GainToApgc(gGain), GUIDE_FM);
-                            guideResetStartMs = tf0;
-                            guideReadStartMs = tf0 + gExpMs;
-                            guideArmed = true;
-                            now = NowMs();
-                            lastHbMs = now;
-                            lock (guide.Sync) {
-                                guide.ExpStartMs = tf0;
-                                guide.ExpEndMs = guideReadStartMs;
-                                guide.LastStartUtc = DateTime.UtcNow;
-                            }
-                        }
-                    }
-                    if (guideArmed) {
-                        now = NowMs();
-                        if (now >= guideReadStartMs) {
-                            lock (guide.Sync) { guide.State = STATE_READING; }
-                            long tr0 = NowMs();
-                            long hwExpMs = tr0 - guideResetStartMs;
-                            uint cmd2DtMs = 0;
-                            if (!g_mockMode) {
-                                uint[] st = g_hw.ExecMbox(2, 1, GainToApgc(gGain), GUIDE_FM);
-                                cmd2DtMs = (st != null && st.Length > 3) ? st[3] : 0U;
-                            }
-                            guideResetStartMs = tr0;
-                            guideArmed = false;
-                            lock (guide.Sync) { guide.State = STATE_DOWNLOAD; }
-                            ushort[] gframe = g_hw.ReadGuideFrame(gsx, gsy, gnx, gny);
-                            long dt = NowMs() - tr0;
-                            lastHbMs = NowMs();
-                            lock (guide.Sync) {
-                                guide.FrameData = gframe;
-                                guide.FrameW = gnx;
-                                guide.FrameH = gny;
-                                guide.ReqPending = false;
-                                guide.ImageReady = true;
-                                guide.State = STATE_IDLE;
-                            }
-                            Log(String.Format("[guide] Exposure DONE {0}x{1} 14-bit (hw_exp={2}ms, cmd2={3}ms, read+dl={4}ms)",
-                                gnx, gny, hwExpMs, cmd2DtMs, dt));
-                            continue;
-                        }
-                    }
-                }
-
-                // 5. Silent PS06 mirror-hold heartbeat every 4s (0 SPI, 0 frames, keeps 30,000s countdown refreshed)
+                // 4. Silent PS06 mirror-hold heartbeat every 4s (0 SPI, 0 frames, keeps 30,000s countdown refreshed)
                 if (!g_mockMode && now - lastHbMs >= 4000) {
-                    g_hw.ExecMbox(5, 0, GainToApgc(guide.Gain), GainToApgc(main.Gain));
+                    g_hw.ExecMbox(5, 0, 0, 0);
                     lastHbMs = NowMs();
                 }
 
@@ -768,21 +573,17 @@ public static class VirtualCmosAlpaca {
                     long r = mainEndMs - NowMs();
                     if (r < sleepMs) sleepMs = (int)Math.Max(1, r);
                 }
-                if (wantGuide && guideArmed) {
-                    long r = guideReadStartMs - NowMs();
-                    if (r < sleepMs) sleepMs = (int)Math.Max(1, r);
-                }
                 g_hwWake.WaitOne(sleepMs);
             } catch (Exception e) {
                 Log("[hw] Loop error: " + e.Message);
                 mainActive = false;
-                guideArmed = false;
-                lock (main.Sync) { main.ReqPending = false; main.State = STATE_IDLE; }
-                lock (guide.Sync) { guide.ReqPending = false; guide.State = STATE_IDLE; }
+                lock (main.Sync) {
+                    main.ReqPending = false;
+                    main.State = STATE_IDLE;
+                    main.Connected = false;
+                }
                 g_hw.Close();
                 g_wantHwOpen = false;
-                g_cams[0].Connected = false;
-                g_cams[1].Connected = false;
             }
         }
         if (g_hw.IsOpen) g_hw.Close();
@@ -977,15 +778,13 @@ public static class VirtualCmosAlpaca {
                     if (path == "/setup" || path.StartsWith("/setup/")) {
                         string html = String.Format(
                             "<!doctype html><html><head><title>VirtualCMOS D5100 Alpaca</title></head><body style='font-family:sans-serif;padding:20px'>"
-                            + "<h2>VirtualCMOS D5100 — Native 14-bit Dual-Zone Server</h2>"
+                            + "<h2>VirtualCMOS D5100 — Full-Frame 14-bit Alpaca Server</h2>"
                             + "<p><b>Hardware:</b> Nikon D5100 (Sony IMX071, v1.01b) &nbsp;|&nbsp; <b>State:</b> {0} &nbsp;|&nbsp; <b>Temp:</b> {1:F1} &deg;C</p>"
-                            + "<ul><li><b>camera/0:</b> {2} ({3}x{4}, RGGB, MaxADU={5}) — Connected={6}</li>"
-                            + "<li><b>camera/1:</b> {7} ({8}x{9}, MaxADU={10}) — Connected={11}</li></ul>"
-                            + "<p>Mode: {12}. Configure gain/ROI directly in N.I.N.A. and PHD2.</p></body></html>",
+                            + "<ul><li><b>camera/0:</b> {2} ({3}x{4}, RGGB, MaxADU={5}) — Connected={6}</li></ul>"
+                            + "<p>Mode: {7}. Configure gain and ROI in your capture client.</p></body></html>",
                             g_hw.IsOpen ? "Active (14-bit MODE 0 + PS06)" : "Standby",
-                            g_cams[0].CcdTempC,
-                            g_cams[0].Name, g_cams[0].Width, g_cams[0].Height, g_cams[0].MaxAdu, g_cams[0].Connected,
-                            g_cams[1].Name, g_cams[1].Width, g_cams[1].Height, g_cams[1].MaxAdu, g_cams[1].Connected,
+                            g_main.CcdTempC,
+                            g_main.Name, g_main.Width, g_main.Height, g_main.MaxAdu, g_main.Connected,
                             g_mockMode ? "Mock" : "Live USB");
                         SendHttp(ns, 200, "text/html; charset=utf-8", Encoding.UTF8.GetBytes(html));
                         return;
@@ -1003,25 +802,24 @@ public static class VirtualCmosAlpaca {
                     }
                     if (path == "/management/v1/configureddevices") {
                         var devs = new object[] {
-                            new { DeviceName = g_cams[0].Name, DeviceType = "Camera", DeviceNumber = 0, UniqueID = g_cams[0].UniqueId },
-                            new { DeviceName = g_cams[1].Name, DeviceType = "Camera", DeviceNumber = 1, UniqueID = g_cams[1].UniqueId }
+                            new { DeviceName = g_main.Name, DeviceType = "Camera", DeviceNumber = 0, UniqueID = g_main.UniqueId }
                         };
                         SendHttp(ns, 200, "application/json", Encoding.UTF8.GetBytes(JsonVal(devs, cliTx, srvTx)));
                         return;
                     }
 
-                    // ---- Camera Device API: /api/v1/camera/{0|1}/{action} ----
+                    // ---- Camera Device API: /api/v1/camera/0/{action} ----
                     string[] segs = path.Trim('/').Split('/');
                     if (segs.Length != 5 || segs[0] != "api" || segs[1] != "v1" || segs[2] != "camera") {
                         SendHttp(ns, 404, "text/plain", Encoding.UTF8.GetBytes("Not found: " + path));
                         return;
                     }
                     int devNum;
-                    if (!int.TryParse(segs[3], out devNum) || devNum < 0 || devNum > 1) {
+                    if (!int.TryParse(segs[3], out devNum) || devNum != 0) {
                         SendHttp(ns, 400, "text/plain", Encoding.UTF8.GetBytes("Invalid camera device number"));
                         return;
                     }
-                    CameraState cam = g_cams[devNum];
+                    CameraState cam = g_main;
                     string act = segs[4];
 
                     // Image array (binary ImageBytes or JSON)
@@ -1055,7 +853,7 @@ public static class VirtualCmosAlpaca {
             switch (act) {
                 case "connected":        return JsonVal(c.Connected, cliTx, srvTx);
                 case "name":             return JsonVal(c.Name, cliTx, srvTx);
-                case "description":      return JsonVal("Nikon D5100 Sony IMX071 Native 14-bit Partitioned VirtualCMOS", cliTx, srvTx);
+                case "description":      return JsonVal("Nikon D5100 Sony IMX071 Full-Frame Native 14-bit VirtualCMOS", cliTx, srvTx);
                 case "driverinfo":       return JsonVal("VirtualCMOS D5100 Native 14-bit MODE 0 + PS06 Alpaca Server", cliTx, srvTx);
                 case "driverversion":    return JsonVal("1.0.0", cliTx, srvTx);
                 case "interfaceversion": return JsonVal(3, cliTx, srvTx);
@@ -1071,11 +869,11 @@ public static class VirtualCmosAlpaca {
                 if (target) {
                     if (!EnsureHardwareState(true)) return JsonNoVal(cliTx, srvTx, ERR_DRIVER, "D5100 open failed: " + g_hw.LastError);
                     lock (c.Sync) { c.Connected = true; }
-                    Log(String.Format("[alpaca] camera/{0} CONNECTED", c.Id));
+                    Log("[alpaca] camera/0 CONNECTED");
                 } else {
                     lock (c.Sync) { c.Connected = false; c.ReqPending = false; c.AbortReq = true; }
-                    Log(String.Format("[alpaca] camera/{0} DISCONNECTED", c.Id));
-                    if (!g_cams[0].Connected && !g_cams[1].Connected) EnsureHardwareState(false);
+                    Log("[alpaca] camera/0 DISCONNECTED");
+                    if (!EnsureHardwareState(false)) return JsonNoVal(cliTx, srvTx, ERR_DRIVER, "D5100 close timed out");
                 }
             }
             return JsonNoVal(cliTx, srvTx);
@@ -1089,8 +887,8 @@ public static class VirtualCmosAlpaca {
                 case "cameraysize":          return JsonVal(c.Height, cliTx, srvTx);
                 case "pixelsizex":           return JsonVal(c.PixelUm, cliTx, srvTx);
                 case "pixelsizey":           return JsonVal(c.PixelUm, cliTx, srvTx);
-                case "sensortype":           return JsonVal(c.SensorType, cliTx, srvTx);
-                case "sensorname":           return JsonVal(c.IsMain ? "Sony IMX071 (14-bit Main)" : "Sony IMX071 (14-bit Guide)", cliTx, srvTx);
+                case "sensortype":           return JsonVal(2, cliTx, srvTx);
+                case "sensorname":           return JsonVal("Sony IMX071 (14-bit Main)", cliTx, srvTx);
                 case "bayeroffsetx":         return JsonVal(0, cliTx, srvTx);
                 case "bayeroffsety":         return JsonVal(0, cliTx, srvTx);
                 case "maxadu":               return JsonVal(c.MaxAdu, cliTx, srvTx);
@@ -1110,8 +908,8 @@ public static class VirtualCmosAlpaca {
                 case "ispulseguiding":       return JsonVal(false, cliTx, srvTx);
                 case "cooleron":             return JsonVal(false, cliTx, srvTx);
                 case "ccdtemperature":       return JsonVal(c.CcdTempC, cliTx, srvTx);
-                case "maxbinx":              return JsonVal(c.IsMain ? 2 : 1, cliTx, srvTx);
-                case "maxbiny":              return JsonVal(c.IsMain ? 2 : 1, cliTx, srvTx);
+                case "maxbinx":              return JsonVal(2, cliTx, srvTx);
+                case "maxbiny":              return JsonVal(2, cliTx, srvTx);
                 case "binx":                 return JsonVal(c.BinX, cliTx, srvTx);
                 case "biny":                 return JsonVal(c.BinY, cliTx, srvTx);
                 case "startx":               return JsonVal(c.StartX, cliTx, srvTx);
@@ -1155,7 +953,7 @@ public static class VirtualCmosAlpaca {
                 case "binx":
                 case "biny":
                     string bk = act == "binx" ? "BinX" : "BinY";
-                    if (!p.TryGetValue(bk, out s) || !int.TryParse(s, out iv) || iv < 1 || iv > (c.IsMain ? 2 : 1))
+                    if (!p.TryGetValue(bk, out s) || !int.TryParse(s, out iv) || iv < 1 || iv > 2)
                         return JsonNoVal(cliTx, srvTx, ERR_INV_VAL, "Unsupported binning: " + s);
                     lock (c.Sync) { c.BinX = iv; c.BinY = iv; }
                     return JsonNoVal(cliTx, srvTx);
@@ -1233,7 +1031,6 @@ public static class VirtualCmosAlpaca {
             if (args[i] == "--port" && i + 1 < args.Length) int.TryParse(args[++i], out g_port);
             else if (args[i] == "--bind" && i + 1 < args.Length) g_bindIp = args[++i];
             else if (args[i] == "--payload" && i + 1 < args.Length) g_payloadPath = args[++i];
-            else if (args[i] == "--raw-guide") g_rawGuide = true;
             else if (args[i] == "--mock") g_mockMode = true;
         }
 
@@ -1242,10 +1039,6 @@ public static class VirtualCmosAlpaca {
             return 1;
         }
 
-        g_cams = new CameraState[] {
-            new CameraState(0, true, g_rawGuide),
-            new CameraState(1, false, g_rawGuide),
-        };
         g_hw = new D5100Hardware(g_payloadPath);
 
         var hwThread = new Thread(HardwareLoop) { Name = "D5100-STA-HW", IsBackground = false };
@@ -1257,10 +1050,9 @@ public static class VirtualCmosAlpaca {
 
         var listener = new TcpListener(IPAddress.Parse(g_bindIp), g_port);
         listener.Start();
-        Log(String.Format("[alpaca] VirtualCMOS D5100 Server listening on http://{0}:{1} (mock={2}, rawGuide={3})",
-            g_bindIp, g_port, g_mockMode, g_rawGuide));
-        Log("[alpaca]   camera/0: " + g_cams[0].Name + " (" + g_cams[0].Width + "x" + g_cams[0].Height + ")");
-        Log("[alpaca]   camera/1: " + g_cams[1].Name + " (" + g_cams[1].Width + "x" + g_cams[1].Height + ")");
+        Log(String.Format("[alpaca] VirtualCMOS D5100 Server listening on http://{0}:{1} (mock={2})",
+            g_bindIp, g_port, g_mockMode));
+        Log("[alpaca]   camera/0: " + g_main.Name + " (" + g_main.Width + "x" + g_main.Height + ")");
         Log("[alpaca] Press Ctrl+C to cleanly restore camera and exit.");
 
         Console.CancelKeyPress += (s, e) => {

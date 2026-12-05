@@ -1,10 +1,10 @@
 <div align="center">
 
-# FReLIT-CMOS
+# FReLIT-D5100-Main
 
 *Firmware-defined Regional Light Integration Timing*
 
-### **一颗物理传感器，多台逻辑相机。**
+### Nikon D5100 · Windows 单主摄全幅采集
 
 [English](README.md) | [简体中文](README_zh.md)
 
@@ -18,6 +18,8 @@
 </div>
 
 ---
+
+本项目派生自 [Narrowcat/FReLIT-CMOS](https://github.com/Narrowcat/FReLIT-CMOS)。Windows ASCOM Alpaca 只发布 `camera/0`（`VirtualCMOS D5100 Main (14-bit)`），输出 **`4928 × 3264` 原生 14 位 RGGB**，涵盖原导星区。支持 N.I.N.A.、ROI、2×2 合并和 FITS 采集。下方的分区实拍来自上游项目。 [Windows 快速开始](#windowsascom-alpaca--独立-fits-cli)
 
 **FReLIT-CMOS** 是一个面向市售消费级单反相机的非商业开源固件与传感时序研究项目，首发验证机型为原厂 **Nikon D5100**（**Sony IMX071** 16.2 MP APS-C 传感器，4.78 µm 像元、RGGB 拜耳阵列，官方固件 `v1.01b`）。
 
@@ -72,25 +74,23 @@ Nikon D5100 内部由 **EXPEED 2** 主控处理器、**EI-155** 外部定时芯�
 
 ---
 
-## 随仓提供的多逻辑相机与软件适配
+## Linux INDI 双相机与上游分区演示
 
-除 1.7 KB 机内时序控制程序外，本仓库随附覆盖 **Windows（ASCOM Alpaca）** 与 **Linux（原生 `libusb-1.0` + `INDI 2.0`）** 的完整主机端虚拟化软件栈，可将单根 USB 连接的原厂 Nikon D5100 拆解为**两台彼此独立的标准逻辑相机**：
+Linux INDI 驱动沿用上游的双行带配置。
 
 | 逻辑设备 | 默认输出规格（可在 `build_payload.py` 自由重划） | 曝光与增益控制 | 典型用途 |
 |---|---|---|---|
-| **主行带相机**（`camera/0` / `FReLIT D5100 Main`） | `4928 × 2912` 原生 14-bit RGGB（`MaxADU = 16383`） | 独立长曝光（`0.1 s`–`3600 s`）、独立模拟增益、ROI 子帧 | 低照度长曝光成像 |
-| **次行带相机**（`camera/1` / `FReLIT D5100 Guide`） | 默认 `2464 × 240` 2×2 合并灰度（加 `--raw-guide` 或 `FRELIT_RAW_GUIDE=1` 输出 `4928 × 240` 原生 14-bit RGGB） | 独立短曝光（`0.1 s`–`10 s`）、独立模拟增益、不打断主区积分 | 并发短曝光 / 导星 / 高亮监测 |
+| **主行带相机**（`FReLIT D5100 Main`） | `4928 × 2912` 原生 14-bit RGGB（`MaxADU = 16383`） | 独立长曝光（`0.1 s`–`3600 s`）、独立模拟增益、ROI 子帧 | 低照度长曝光成像 |
+| **次行带相机**（`FReLIT D5100 Guide`） | 默认 `2464 × 240` 2×2 合并灰度（加 `FRELIT_RAW_GUIDE=1` 输出 `4928 × 240` 原生 14-bit RGGB） | 独立短曝光（`0.1 s`–`10 s`）、独立模拟增益、不打断主区积分 | 并发短曝光 / 导星 / 高亮监测 |
 
-- **Windows ASCOM Alpaca（`alpaca/VirtualCmosAlpaca.exe`）**：内置标准 **ASCOM Alpaca `ICameraV3`** 自动发现（`UDP 32227`）与高速二进制 `ImageBytes` 传输。支持 Alpaca 协议的常见拍摄软件（如 **N.I.N.A.**、**SharpCap**、**ASCOM Diagnostics** 及自定义 REST / Python 客户端）均无需额外插件即可自动发现并并发连接两台逻辑相机。
 - **Linux 原生 `libusb-1.0` + INDI 驱动（`indi/indi_frelit_d5100`）**：独立 C++17 USB PTP/MTP 控制器与多设备 `INDI::CCD` 驱动（不依赖 `gphoto2`），同时暴露 `FReLIT D5100 Main` 与 `FReLIT D5100 Guide` 两路标准相机。可直接接入 **KStars/Ekos**、**PHD2**、**CCDciel** 及 **QHY QUARCS** 等开源 Linux 天文盒子（已完成实机 D5100 + QUARCS 官方手机端双相机同步绑定与 14-bit FITS 并发实拍验证）。详见 [indi/README.md](indi/README.md)。
-- **开箱即用标准 FITS 采集（`tools/capture_fits.py`）**：零第三方拍摄软件依赖，直接同步采集双逻辑相机图像并保存为标准无符号 16-bit FITS（`BITPIX=16`、`BZERO=32768`、`BAYERPAT='RGGB'`），可直接导入 **Siril**、**PixInsight**、**ASTAP** 与 **DS9** 处理。
 - **行带比例可按需定制**：仓库默认提供“宽主区 + 窄次区”参考配置；可在 [firmware/build_payload.py](firmware/build_payload.py) 中自由修改行带起止与高度（`WIN_START`、`WIN_H`），实现如首页实拍所示的 50% / 50% 等任意分区比例。
 
 <p align="center">
   <img src="docs/assets/nina_dual_5050_concurrent.gif" alt="两个独立 N.I.N.A. 实例通过单根 USB 与 ASCOM Alpaca 并发驱动一台 50/50 拆分的原厂 Nikon D5100" width="960"/>
 </p>
 <p align="center"><sub>
-  <b>Windows ASCOM Alpaca 实机录屏（2 倍速）：</b>两个独立的 <b>N.I.N.A. 3.2</b> 实例经单根 USB 线并发接入同一台原厂 Nikon D5100（50% / 50% 均分，各 <code>4928 × 1552</code> 原生 14-bit RGGB）。左侧实例对下半幅执行连续 <b>6.0 s</b> 长曝光（最终完整呈现 180° 6 秒时钟扇面与贯通金色光轨）期间，右侧实例对上半幅持续 <b>0.2 s</b> 连拍，不间断交付 3 帧锐利短曝光画面，彼此互不打断。
+  <b>上游 Windows ASCOM Alpaca 实机录屏（2 倍速）：</b>两个独立的 <b>N.I.N.A. 3.2</b> 实例经单根 USB 线并发接入同一台原厂 Nikon D5100（50% / 50% 均分，各 <code>4928 × 1552</code> 原生 14-bit RGGB）。左侧实例对下半幅执行连续 <b>6.0 s</b> 长曝光（最终完整呈现 180° 6 秒时钟扇面与贯通金色光轨）期间，右侧实例对上半幅持续 <b>0.2 s</b> 连拍，不间断交付 3 帧锐利短曝光画面，彼此互不打断。
 </sub></p>
 
 <p align="center">
@@ -112,16 +112,18 @@ Nikon D5100 内部由 **EXPEED 2** 主控处理器、**EI-155** 外部定时芯�
 需 Python 3 与 Windows 自带 `.NET 4.0`：
 
 ```powershell
-# 1. 编译运行期 RAM 载荷（Python 3 标准库）与多逻辑相机 Alpaca 桥接服务
+# 1. 编译运行期 RAM 载荷（Python 3 标准库）与单主摄 Alpaca 桥接服务
 python firmware\build_payload.py
 powershell -ExecutionPolicy Bypass -File alpaca\build.ps1
 
 # 2a. 独立 FITS 实拍 CLI（需 numpy：pip install -r requirements.txt）
-python tools\capture_fits.py --auto-server --exp 2.0 --gain 100 --guide-count 2 --out captures
+python tools\capture_fits.py --auto-server --exp 2.0 --gain 100 --out captures
 
-# 2b. 或启动 ASCOM Alpaca 双逻辑相机服务，直接接入 N.I.N.A. / SharpCap 等标准客户端
+# 2b. 或启动 ASCOM Alpaca 单主摄服务，直接接入 N.I.N.A. / SharpCap 等标准客户端
 .\alpaca\bin\VirtualCmosAlpaca.exe
 ```
+
+Windows 从 `4992 × 3280` 的 RAW 缓冲区以 `(8, 8)` 为起点提取有效画幅。更新后，按 `4928 × 3264` 尺寸采集校准帧。
 
 ### Linux（原生 `libusb-1.0` + INDI / QUARCS / Ekos）
 
@@ -160,7 +162,7 @@ frelit-cmos/
 ```powershell
 python -m unittest discover -s tests -v        # 离线单测（载荷哈希 + FITS 格式）
 python tests\verify_alpaca_live.py --mock      # 离线模拟 ASCOM Alpaca + ImageBytes + UDP
-python tests\verify_alpaca_live.py --live      # 真机双行带并发曝光 + ROI + 无损还原验收
+python tests\verify_alpaca_live.py --live      # 真机全幅 + ROI + 待机恢复验收
 ```
 
 ---

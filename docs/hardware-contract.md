@@ -27,7 +27,7 @@ This document contains **everything** required to maintain the FR80 payload or p
 | `0xEF560000` | `0x80` B | Host ↔ Payload Mailbox (`+0x00..0x0F` request, `+0x20..0x3F` status, `+0x40..0x4B` guide `s1/s2` timestamps) |
 | `0xEF560100` | `0x40` B | Payload private state (`+0x0C` active flag, `+0x10` start tick, `+0x20..0x3B` saved `670001F8..210`) |
 | `0xE5DB1000` | `32,747,520` B (`3280 × 9984`) | RAW Pool Slot 3 — **`GUIDE_BUF`** (14-bit BE16, active guide rows `0..239`) |
-| `0xE7CEC000` | `32,747,520` B (`3280 × 9984`) | RAW Pool Slot 4 — **`MAIN_BUF`** (14-bit BE16, full `4992 × 3280`; active main crop `rows 368..3279 × cols 0..4927`) |
+| `0xE7CEC000` | `32,747,520` B (`3280 × 9984`) | RAW Pool Slot 4 — **`MAIN_BUF`** (14-bit BE16, full `4992 × 3280`; see the host crop below) |
 | `0x8F9D704C` / `0x8F9D70A4` | `u32 BE` | Hardware IRQ vector slots `irq31` (orig `0x001D9AD8`) and `irq53` (orig `0x001D9BB8`) |
 | `0x68000D04` | RTOS TCB | `TCB17` (LV frame controller, suspended during active session); `TCB18` (500 ms LV watchdog, suspended) |
 | `0x8F960E84` / `0x8F960F84` | `u16 BE` | Live View mirror countdown & backup (refreshed to `30000` s on every mailbox call) |
@@ -78,8 +78,9 @@ Every host port (Windows WPD, Linux `libusb`, macOS, INDI) uses the exact same 4
 
 ### Pixel Geometry & Unpacking
 - Every row in `MAIN_BUF` and `GUIDE_BUF` is **`9984` bytes** (`4992` big-endian `uint16` pixels, low 14 bits valid: `val = ((b[2x] << 8) | b[2x+1]) & 0x3FFF`).
-- **Active columns**: `0..4947` (crop `0..4927` for `4928` width; Bayer phase is **`RGGB`** starting at `(0, 0)`). Columns `4948..4983` are right optical black (`~600` ADU); `4984..4991` are zero padding.
-- **Active Main rows**: `368..3279` (`2912` rows, 14-row guard below Guide boundary row `353`).
+- **Active columns**: `0..4947`, with **`RGGB`** Bayer phase at `(0, 0)`. Columns `4948..4983` are right optical black (`~600` ADU), and `4984..4991` are zero padding.
+- **Windows Main crop**: columns `8..4935` and rows `8..3271` of `MAIN_BUF`, yielding `4928 × 3264` RGGB. The entire crop shares one exposure.
+- **Linux INDI Main crop**: columns `0..4927` and rows `368..3279`, yielding `4928 × 2912` RGGB with a 14-row guard after the Guide window.
 - **Active Guide rows**: `0..239` in `GUIDE_BUF` (rows `252..255` are sensor post-window blanking).
 
 ---

@@ -1,10 +1,10 @@
 <div align="center">
 
-# FReLIT-CMOS
+# FReLIT-D5100-Main
 
 *Firmware-defined Regional Light Integration Timing*
 
-### **One physical sensor. Multiple logical cameras.**
+### Nikon D5100 · Full-frame single-camera capture on Windows
 
 [English](README.md) | [简体中文](README_zh.md)
 
@@ -18,6 +18,8 @@
 </div>
 
 ---
+
+Derived from [Narrowcat/FReLIT-CMOS](https://github.com/Narrowcat/FReLIT-CMOS), this fork exposes one Windows ASCOM Alpaca device, `camera/0` (`VirtualCMOS D5100 Main (14-bit)`). It delivers **`4928 × 3264` native 14-bit RGGB**, including the former guide strip, with ROI, 2×2 binning, and FITS capture. The split-sensor demonstrations below are from upstream. [Windows quick start](#windows-ascom-alpaca--standalone-fits-cli)
 
 **FReLIT-CMOS** is a non-commercial open-source firmware and sensor-timing research project for off-the-shelf consumer DSLRs, initially verified on a stock **Nikon D5100** (**Sony IMX071** 16.2 MP APS-C sensor, 4.78 µm pixel pitch, RGGB Bayer array, official firmware `v1.01b`).
 
@@ -72,25 +74,23 @@ On exit, all hardware parameters, interrupts, and RAM buffers are restored verba
 
 ---
 
-## Multi-Logical-Camera Software Stack
+## Linux INDI dual-camera driver and upstream demonstrations
 
-Beyond the 1.7 KB RAM timing payload, this repository ships complete host-side virtualization layers for **both Windows (`ASCOM Alpaca`) and Linux (`libusb-1.0` + `INDI 2.0`)**, splitting one USB-connected Nikon D5100 into **two independently controllable logical cameras**:
+The Linux INDI driver uses the upstream two-band layout.
 
 | Logical Device | Default Output (Editable in `build_payload.py`) | Exposure & Gain Control | Typical Role |
 |---|---|---|---|
-| **Primary Band** (`camera/0` / `FReLIT D5100 Main`) | `4928 × 2912` native 14-bit RGGB (`MaxADU = 16383`) | Independent long exposure (`0.1 s`–`3600 s`), independent analog gain, ROI subframe | Deep-exposure / low-light imaging |
-| **Secondary Band** (`camera/1` / `FReLIT D5100 Guide`) | `2464 × 240` 2×2 binned mono (or `4928 × 240` native 14-bit RGGB via `--raw-guide` / `FRELIT_RAW_GUIDE=1`) | Independent short exposure (`0.1 s`–`10 s`), independent analog gain, non-blocking readout | Concurrent short-exposure / guiding / monitoring |
+| **Primary Band** (`FReLIT D5100 Main`) | `4928 × 2912` native 14-bit RGGB (`MaxADU = 16383`) | Independent long exposure (`0.1 s`–`3600 s`), independent analog gain, ROI subframe | Deep-exposure / low-light imaging |
+| **Secondary Band** (`FReLIT D5100 Guide`) | `2464 × 240` 2×2 binned mono (or `4928 × 240` native 14-bit RGGB via `FRELIT_RAW_GUIDE=1`) | Independent short exposure (`0.1 s`–`10 s`), independent analog gain, non-blocking readout | Concurrent short-exposure / guiding / monitoring |
 
-- **Windows ASCOM Alpaca (`alpaca/VirtualCmosAlpaca.exe`)**: Exposes standard **ASCOM Alpaca `ICameraV3`** discovery (`UDP 32227`) and fast binary `ImageBytes` transfers. Any Alpaca-capable capture suite—such as **N.I.N.A.**, **SharpCap**, **ASCOM Diagnostics**, or custom REST/Python clients—discovers both logical cameras automatically with zero custom plugins.
 - **Native Linux `libusb-1.0` + INDI Driver (`indi/indi_frelit_d5100`)**: Standalone C++17 USB PTP/MTP controller + multi-device `INDI::CCD` driver (`FReLIT D5100 Main` + `FReLIT D5100 Guide`, zero `gphoto2` dependency). Drops directly into **KStars/Ekos**, **PHD2**, **CCDciel**, and open-source Linux astro boxes such as **QHY QUARCS** (verified on live Nikon D5100 + official QUARCS mobile App, concurrently capturing 14-bit main FITS and 0.5 s guider FITS over one USB cable). See [indi/README.md](indi/README.md).
-- **Standard FITS Workflow (`tools/capture_fits.py`)**: Acquires synchronized frames from both logical cameras with zero third-party capture software dependencies, writing standard unsigned 16-bit FITS (`BITPIX=16`, `BZERO=32768`, `BAYERPAT='RGGB'`) directly readable by **Siril**, **PixInsight**, **ASTAP**, and **DS9**.
 - **Configurable Band Partitioning**: The default build ships a wide-primary / narrow-secondary reference layout; row-band start and height (`WIN_START`, `WIN_H`) can be edited in [firmware/build_payload.py](firmware/build_payload.py) to realize arbitrary ratios such as the 50% / 50% split demonstrated above.
 
 <p align="center">
   <img src="docs/assets/nina_dual_5050_concurrent.gif" alt="Two independent N.I.N.A. instances concurrently driving one stock Nikon D5100 split 50/50 into two 4928x1552 14-bit Alpaca logical cameras" width="960"/>
 </p>
 <p align="center"><sub>
-  <b>Windows ASCOM Alpaca (2× speed):</b> Two independent <b>N.I.N.A. 3.2</b> instances connected to one stock Nikon D5100 over a single USB cable (50% / 50% split, <code>4928 × 1552</code> native 14-bit RGGB each). While the left instance integrates an unbroken <b>6.0 s</b> exposure on the bottom half (revealing the full 180° 6 s clock wedge and continuous golden sweep), the right instance continuously loops <b>0.2 s</b> exposures on the top half—delivering 3 independent crisp frames during the 6 s integration with zero disruption.
+  <b>Upstream Windows ASCOM Alpaca (2× speed):</b> Two independent <b>N.I.N.A. 3.2</b> instances connected to one stock Nikon D5100 over a single USB cable (50% / 50% split, <code>4928 × 1552</code> native 14-bit RGGB each). While the left instance integrates an unbroken <b>6.0 s</b> exposure on the bottom half (revealing the full 180° 6 s clock wedge and continuous golden sweep), the right instance continuously loops <b>0.2 s</b> exposures on the top half—delivering 3 independent crisp frames during the 6 s integration with zero disruption.
 </sub></p>
 
 <p align="center">
@@ -112,16 +112,18 @@ Beyond the 1.7 KB RAM timing payload, this repository ships complete host-side v
 Requires Python 3 and built-in Windows `.NET 4.0`:
 
 ```powershell
-# 1. Build the runtime RAM payload (Python 3 stdlib only) and multi-camera Alpaca bridge
+# 1. Build the runtime RAM payload (Python 3 stdlib only) and single-camera Alpaca bridge
 python firmware\build_payload.py
 powershell -ExecutionPolicy Bypass -File alpaca\build.ps1
 
 # 2a. Standalone FITS capture CLI (requires numpy: pip install -r requirements.txt)
-python tools\capture_fits.py --auto-server --exp 2.0 --gain 100 --guide-count 2 --out captures
+python tools\capture_fits.py --auto-server --exp 2.0 --gain 100 --out captures
 
-# 2b. Or launch the ASCOM Alpaca dual-camera server for N.I.N.A. / SharpCap / any Alpaca client
+# 2b. Or launch the ASCOM Alpaca single-camera server for N.I.N.A. / SharpCap / any Alpaca client
 .\alpaca\bin\VirtualCmosAlpaca.exe
 ```
+
+The Windows driver crops the `4992 × 3280` RAW buffer from `(8, 8)`. Capture calibration frames at the new `4928 × 3264` dimensions.
 
 ### Linux (Native `libusb-1.0` + INDI / QUARCS / Ekos)
 
@@ -160,7 +162,7 @@ frelit-cmos/
 ```powershell
 python -m unittest discover -s tests -v        # Offline unit tests (payload SHA-256 + FITS format)
 python tests\verify_alpaca_live.py --mock      # Offline ASCOM Alpaca + ImageBytes + UDP discovery check
-python tests\verify_alpaca_live.py --live      # Live Nikon D5100 concurrent dual-band + ROI + restore check
+python tests\verify_alpaca_live.py --live      # Live Nikon D5100 full-frame + ROI + restore check
 ```
 
 ---

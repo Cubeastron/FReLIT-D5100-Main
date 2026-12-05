@@ -1,15 +1,15 @@
-"""Zero-dependency native 14-bit FITS capture & inspection CLI for VirtualCMOS D5100 (ASCOM Alpaca).
+"""Capture a full-frame 14-bit FITS from the VirtualCMOS D5100 Main camera.
 
 Talks to VirtualCmosAlpaca.exe over standard ASCOM Alpaca HTTP + ImageBytes and writes standard
 unsigned 16-bit astronomical FITS files (BITPIX=16, BZERO=32768, BAYERPAT='RGGB') readable directly
 in Siril, PixInsight, ASTAP, and DS9—with zero third-party FITS packages required.
 
 Examples:
-  # Auto-start server and shoot one 2.0s native 14-bit Main FITS + 2 concurrent 0.8s Guide FITS:
-  python tools/capture_fits.py --auto-server --exp 2.0 --gain 100 --guide-count 2 --out ./captures
+  # Auto-start the server and capture one 2.0-second Main exposure:
+  python tools/capture_fits.py --auto-server --exp 2.0 --gain 100 --out ./captures
 
   # Offline mock test (no camera required):
-  python tools/capture_fits.py --auto-server --mock --exp 1.0 --guide-count 1 --out ./mock_out
+  python tools/capture_fits.py --auto-server --mock --exp 1.0 --out ./captures/mock
 """
 import argparse
 import datetime as dt
@@ -147,12 +147,9 @@ def main():
     ap.add_argument("--url", default="http://127.0.0.1:11111", help="Alpaca server URL")
     ap.add_argument("--auto-server", action="store_true", help="Launch and cleanly stop VirtualCmosAlpaca.exe")
     ap.add_argument("--mock", action="store_true", help="Pass --mock to auto-started server")
-    ap.add_argument("--raw-guide", action="store_true", help="Use raw 14-bit RGGB guide frames instead of 2x2 Mono")
     ap.add_argument("--exp", type=float, default=2.0, help="Main exposure duration in seconds")
     ap.add_argument("--gain", type=int, default=100, help="Main gain (0..300 -> APGC 0x00..0x78)")
-    ap.add_argument("--guide-count", type=int, default=0, help="Concurrent Guide frames to capture during Main exposure")
-    ap.add_argument("--guide-exp", type=float, default=0.8, help="Guide exposure duration in seconds")
-    ap.add_argument("--guide-gain", type=int, default=100, help="Guide gain (0..300)")
+    ap.add_argument("--guide-count", type=int, choices=[0], default=0, help=argparse.SUPPRESS)
     ap.add_argument("--out", default="captures", help="Output directory for FITS files")
     args = ap.parse_args()
 
@@ -165,11 +162,10 @@ def main():
         cmd = [str(exe), "--port", str(port), "--bind", parsed.hostname or "127.0.0.1"]
         if args.mock:
             cmd.append("--mock")
-        if args.raw_guide:
-            cmd.append("--raw-guide")
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
 
     c = AlpacaClient(args.url)
+    connected = False
     try:
         for _ in range(50):
             try:
@@ -181,8 +177,7 @@ def main():
             raise RuntimeError("Could not reach Alpaca server at " + args.url)
 
         c.put("/api/v1/camera/0/connected", {"Connected": "true"})
-        if args.guide_count > 0:
-            c.put("/api/v1/camera/1/connected", {"Connected": "true"})
+        connected = True
 
         c.put("/api/v1/camera/0/gain", {"Gain": args.gain})
         temp_c = float(c.get("/api/v1/camera/0/ccdtemperature"))
@@ -191,31 +186,10 @@ def main():
         c.put("/api/v1/camera/0/startexposure", {"Duration": str(args.exp), "Light": "true"})
         print(f"Started Main 14-bit exposure: {args.exp:.2f}s, gain={args.gain}, temp={temp_c:.1f}C")
 
-        if args.guide_count > 0:
-            c.put("/api/v1/camera/1/gain", {"Gain": args.guide_gain})
-            g_st = int(c.get("/api/v1/camera/1/sensortype"))
-            g_pix = float(c.get("/api/v1/camera/1/pixelsizex"))
-            for gi in range(1, args.guide_count + 1):
-                c.put("/api/v1/camera/1/startexposure", {"Duration": str(args.guide_exp), "Light": "true"})
-                while not c.get("/api/v1/camera/1/imageready"):
-                    time.sleep(0.05)
-                gimg = c.get_image(1)
-                g_path = out_dir / f"vcmos_guide_{ts}_{gi:02d}.fits"
-                cards = [
-                    ("INSTRUME", "VirtualCMOS D5100 Guide (IMX071 14-bit)", "Guide zone"),
-                    ("EXPTIME", float(args.guide_exp), "Exposure duration (s)"),
-                    ("GAIN", int(args.guide_gain), "Analog gain index (0..300)"),
-                    ("CCD-TEMP", temp_c, "Sensor thermistor temperature (C)"),
-                    ("XPIXSZ", g_pix, "Pixel pitch X (um)"),
-                    ("YPIXSZ", g_pix, "Pixel pitch Y (um)"),
-                    ("DATE-OBS", c.get("/api/v1/camera/1/lastexposurestarttime"), "UTC exposure start"),
-                ]
-                if g_st == 2:
-                    cards.append(("BAYERPAT", "RGGB", "Bayer CFA pattern"))
-                write_fits_u16(g_path, gimg, cards)
-                print(f"Saved {g_path} -> {frame_stats(gimg, is_bayer=(g_st == 2))}")
-
+        deadline = time.monotonic() + max(args.exp, 0.1) + 45
         while not c.get("/api/v1/camera/0/imageready"):
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Timed out waiting for the Main exposure")
             time.sleep(0.1)
         mimg = c.get_image(0)
         m_path = out_dir / f"vcmos_main_{ts}_{args.exp:.1f}s_g{args.gain}.fits"
@@ -233,9 +207,9 @@ def main():
         write_fits_u16(m_path, mimg, m_cards)
         print(f"Saved {m_path} -> {frame_stats(mimg, is_bayer=True)}")
     finally:
-        for cid in (1, 0):
+        if connected:
             try:
-                c.put(f"/api/v1/camera/{cid}/connected", {"Connected": "false"})
+                c.put("/api/v1/camera/0/connected", {"Connected": "false"})
             except Exception:
                 pass
         if proc is not None:

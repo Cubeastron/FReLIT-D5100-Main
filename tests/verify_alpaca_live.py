@@ -1,4 +1,4 @@
-"""End-to-end ASCOM Alpaca verifier simulating N.I.N.A. (Main 14-bit) + PHD2 (concurrent Guide 14-bit).
+"""End-to-end ASCOM Alpaca verifier for the full-frame D5100 Main camera.
 
 Usage:
   python tests/verify_alpaca_live.py --mock   # offline protocol + ImageBytes check
@@ -10,8 +10,8 @@ import math
 import socket
 import struct
 import subprocess
-import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -113,116 +113,109 @@ def analyze_14bit(label: str, img: np.ndarray, is_bayer: bool):
     return gcd, ch_gcds
 
 
-def run_suite(port: int, live: bool, raw_guide: bool):
+def take_exposure(client: AlpacaClient, duration: float) -> tuple[np.ndarray, float]:
+    client.put("/api/v1/camera/0/startexposure", {"Duration": str(duration), "Light": "true"})
+    deadline = time.monotonic() + duration + 20
+    while not client.get("/api/v1/camera/0/imageready"):
+        if time.monotonic() >= deadline:
+            raise TimeoutError("Main exposure did not finish")
+        time.sleep(0.05)
+    return client.get_image_bytes(0)
+
+
+def run_suite(port: int, live: bool):
     exe = Path(__file__).resolve().parent.parent / "alpaca" / "bin" / "VirtualCmosAlpaca.exe"
     cmd = [str(exe), "--port", str(port), "--bind", "127.0.0.1"]
     if not live:
         cmd.append("--mock")
-    if raw_guide:
-        cmd.append("--raw-guide")
 
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    c = AlpacaClient(f"http://127.0.0.1:{port}")
+    base_url = f"http://127.0.0.1:{port}"
+    client = AlpacaClient(base_url)
+    connected = False
     try:
-        # Wait for HTTP ready
         for _ in range(40):
             try:
-                vers = c.get("/management/apiversions")
-                if vers == [1]:
+                if client.get("/management/apiversions") == [1]:
                     break
-            except Exception:
+            except OSError:
                 time.sleep(0.1)
         else:
             raise RuntimeError("Alpaca server failed to start")
 
         test_udp_discovery(port)
-        desc = c.get("/management/v1/description")
-        devs = c.get("/management/v1/configureddevices")
-        assert len(devs) == 2, devs
-        print(f"[PASS] Management API: {desc['ServerName']} -> {[d['DeviceName'] for d in devs]}")
-
-        # Connect both cameras (simulating N.I.N.A. + PHD2 connecting simultaneously)
-        c.put("/api/v1/camera/0/connected", {"Connected": "true"})
-        c.put("/api/v1/camera/1/connected", {"Connected": "true"})
-        assert c.get("/api/v1/camera/0/connected") is True
-        assert c.get("/api/v1/camera/1/connected") is True
-
-        m_w = c.get("/api/v1/camera/0/cameraxsize")
-        m_h = c.get("/api/v1/camera/0/cameraysize")
-        m_max = c.get("/api/v1/camera/0/maxadu")
-        m_st = c.get("/api/v1/camera/0/sensortype")
-        g_w = c.get("/api/v1/camera/1/cameraxsize")
-        g_h = c.get("/api/v1/camera/1/cameraysize")
-        g_st = c.get("/api/v1/camera/1/sensortype")
-        temp = c.get("/api/v1/camera/0/ccdtemperature")
-        assert (m_w, m_h, m_max, m_st) == (4928, 2912, 16383, 2)
-        print(f"[PASS] Connected Main={m_w}x{m_h} RGGB MaxADU={m_max} | Guide={g_w}x{g_h} st={g_st} | temp={temp}C")
-
-        # Concurrent N.I.N.A. (3.5s Main) + PHD2 (3x 0.8s Guide)
-        c.put("/api/v1/camera/0/gain", {"Gain": 100})
-        c.put("/api/v1/camera/1/gain", {"Gain": 100})
-        c.put("/api/v1/camera/0/startexposure", {"Duration": "3.5", "Light": "true"})
-
-        for gi in range(1, 4):
-            c.put("/api/v1/camera/1/startexposure", {"Duration": "0.8", "Light": "true"})
-            for _ in range(100):
-                if c.get("/api/v1/camera/1/imageready"):
-                    break
-                time.sleep(0.05)
-            assert c.get("/api/v1/camera/1/imageready"), f"Guide #{gi} timeout"
-            gimg, gdt = c.get_image_bytes(1)
-            assert gimg.shape == (g_h, g_w), gimg.shape
-            ggcd, gch = analyze_14bit(f"Guide#{gi} ({gdt:.0f}ms)", gimg, is_bayer=(g_st == 2))
-            assert ggcd == 1, f"Guide not native 14-bit: gcd={ggcd}"
-
-        # Wait for Main to complete
-        for _ in range(200):
-            if c.get("/api/v1/camera/0/imageready"):
-                break
-            time.sleep(0.1)
-        assert c.get("/api/v1/camera/0/imageready"), "Main timeout"
-        mimg, mdt = c.get_image_bytes(0)
-        assert mimg.shape == (m_h, m_w), mimg.shape
-        mgcd, mch = analyze_14bit(f"Main3.5s ({mdt:.0f}ms)", mimg, is_bayer=True)
-        assert mgcd == 1 and mch == [1, 1, 1, 1], f"Main not native 14-bit: {mgcd}, {mch}"
-        print(f"[PASS] Main bottom row 2911 mean={mimg[-1, 100:4800].mean():.2f}, std={mimg[-1, 100:4800].std():.2f}")
-
-        # Test N.I.N.A. autofocus ROI subframe (512x512)
-        c.put("/api/v1/camera/0/startx", {"StartX": 2000})
-        c.put("/api/v1/camera/0/starty", {"StartY": 1200})
-        c.put("/api/v1/camera/0/numx", {"NumX": 512})
-        c.put("/api/v1/camera/0/numy", {"NumY": 512})
-        c.put("/api/v1/camera/0/startexposure", {"Duration": "0.3", "Light": "true"})
-        for _ in range(100):
-            if c.get("/api/v1/camera/0/imageready"):
-                break
-            time.sleep(0.05)
-        roi_img, roidt = c.get_image_bytes(0)
-        assert roi_img.shape == (512, 512), roi_img.shape
-        rgcd, rch = analyze_14bit(f"MainROI ({roidt:.0f}ms)", roi_img, is_bayer=True)
-        assert rgcd == 1, f"ROI gcd={rgcd}"
-
-        # Clean disconnect of both cameras -> triggers CMD_CLEANUP & camera restore!
-        c.put("/api/v1/camera/1/connected", {"Connected": "false"})
-        c.put("/api/v1/camera/0/connected", {"Connected": "false"})
-        time.sleep(0.5)
-        print("[PASS] Both cameras cleanly disconnected and hardware restored!")
-    finally:
-        proc.terminate()
+        devices = client.get("/management/v1/configureddevices")
+        assert devices == [{
+            "DeviceName": "VirtualCMOS D5100 Main (14-bit)",
+            "DeviceType": "Camera",
+            "DeviceNumber": 0,
+            "UniqueID": "vcmos-d5100-main-0001",
+        }], devices
+        with urllib.request.urlopen(f"{base_url}/setup", timeout=5) as response:
+            setup = response.read().decode("utf-8")
+        assert "4928x3264" in setup and "camera/1" not in setup, setup
         try:
-            out, _ = proc.communicate(timeout=10)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            out, _ = proc.communicate()
+            client.get("/api/v1/camera/1/name")
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 400, exc
+            exc.close()
+        else:
+            raise AssertionError("camera/1 is still exposed")
+        print("[PASS] Alpaca discovery, setup and device routes expose Main only")
+
+        client.put("/api/v1/camera/0/connected", {"Connected": "true"})
+        connected = True
+        assert client.get("/api/v1/camera/0/connected") is True
+        width, height, max_adu, sensor_type, offset_x, offset_y = (
+            client.get(f"/api/v1/camera/0/{property_name}") for property_name in
+            ("cameraxsize", "cameraysize", "maxadu", "sensortype", "bayeroffsetx", "bayeroffsety")
+        )
+        assert (width, height, max_adu, sensor_type, offset_x, offset_y) == (4928, 3264, 16383, 2, 0, 0)
+        client.put("/api/v1/camera/0/gain", {"Gain": 100})
+        image, transfer_ms = take_exposure(client, 3.5)
+        assert image.shape == (height, width), image.shape
+        assert image.max() <= max_adu
+        pixel_step, bayer_steps = analyze_14bit(f"Main 3.5s ({transfer_ms:.0f}ms)", image, is_bayer=True)
+        assert pixel_step == 1 and bayer_steps == [1, 1, 1, 1], (pixel_step, bayer_steps)
+
+        # Exercise the new top rows, the opposite edge, and binned bottom-right coordinates.
+        for binning, start_x, start_y, size in (
+            (1, 0, 0, 256),
+            (1, width - 512, height - 512, 512),
+            (2, width // 2 - 128, height // 2 - 128, 128),
+        ):
+            for prop, value in (("BinX", binning), ("StartX", start_x), ("StartY", start_y),
+                                ("NumX", size), ("NumY", size)):
+                client.put(f"/api/v1/camera/0/{prop.lower()}", {prop: value})
+            roi, _ = take_exposure(client, 0.3)
+            assert roi.shape == (size, size) and roi.max() <= max_adu, roi.shape
+            print(f"[PASS] {binning}x{binning} ROI ({start_x}, {start_y}) -> {size}x{size}")
+
+        client.put("/api/v1/camera/0/connected", {"Connected": "false"})
+        connected = False
+        assert client.get("/api/v1/camera/0/connected") is False
+        print("[PASS] Main disconnected")
+    finally:
+        if connected:
+            try:
+                client.put("/api/v1/camera/0/connected", {"Connected": "false"})
+            except (OSError, RuntimeError):
+                pass
+        proc.terminate()
+        logs, _ = proc.communicate(timeout=10)
         print("\n--- VirtualCmosAlpaca Server Log ---")
-        print(out)
+        print(logs)
+    if live:
+        assert "CMD_CLEANUP ok" in logs and "Staging restored=True" in logs
+        assert "Camera standby verified: lv=0" in logs
+        print("[PASS] D5100 RAM restored and standby verified")
 
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("--live", action="store_true", help="Run against live USB-connected Nikon D5100")
-    ap.add_argument("--mock", action="store_true", help="Run against synthetic 14-bit mock backend")
-    ap.add_argument("--raw-guide", action="store_true")
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--live", action="store_true", help="Run against live USB-connected Nikon D5100")
+    mode.add_argument("--mock", action="store_true", help="Run against the synthetic backend (default)")
     ap.add_argument("--port", type=int, default=11111)
     args = ap.parse_args()
-    run_suite(args.port, live=args.live and not args.mock, raw_guide=args.raw_guide)
+    run_suite(args.port, live=args.live)
