@@ -1,4 +1,5 @@
-// FReLIT-CMOS Native INDI 2.0.8 Dual-Camera Driver (Nikon D5100 v1.01b / Sony IMX071)
+// FReLIT-CMOS native INDI camera driver (Nikon D5100 v1.01b / Sony IMX071)
+// FRELIT_MAIN_ONLY exposes one 4928 x 3264 Full Frame camera.
 // Exposes ONE USB-connected stock Nikon D5100 as TWO independent INDI::CCD devices:
 //   - "FReLIT D5100 Main"  : 4928 x 2912 native 14-bit RGGB (4.78 um), long exposure + PS06 sleep
 //   - "FReLIT D5100 Guide" : 2464 x 240  2x2 mono (9.56 um, default) or 4928 x 240 RGGB (FRELIT_RAW_GUIDE=1)
@@ -12,6 +13,7 @@
 
 #include <indiccd.h>
 #include <indipropertynumber.h>
+#include <indiversion.h>
 
 #include <algorithm>
 #include <atomic>
@@ -89,7 +91,7 @@ public:
 private:
     FReLITController()
         : mock_mode_(EnvFlag("FRELIT_MOCK")),
-          raw_guide_(EnvFlag("FRELIT_RAW_GUIDE")),
+          raw_guide_(!frelit::MAIN_ONLY && EnvFlag("FRELIT_RAW_GUIDE")),
           hw_(mock_mode_) {
         worker_ = std::thread(&FReLITController::HardwareLoop, this);
     }
@@ -143,13 +145,14 @@ public:
     explicit FReLITCamera(bool is_main)
         : is_main_(is_main), raw_guide_(FReLITController::Instance().RawGuide()) {
         setVersion(1, 0);
-        setDeviceName(is_main_ ? "FReLIT D5100 Main" : "FReLIT D5100 Guide");
+        setDeviceName(getDefaultName());
         FReLITController::Instance().RegisterCamera(is_main_, this);
     }
 
     ~FReLITCamera() override = default;
 
     const char* getDefaultName() override {
+        if (frelit::MAIN_ONLY) return "FReLIT D5100 Full Frame";
         return is_main_ ? "FReLIT D5100 Main" : "FReLIT D5100 Guide";
     }
 
@@ -177,34 +180,50 @@ public:
             if (is_main_) {
                 SetCCDParams(frelit::MAIN_WIDTH, frelit::MAIN_HEIGHT, 16, 4.78f, 4.78f);
                 PrimaryCCD.setMinMaxStep("CCD_EXPOSURE", "CCD_EXPOSURE_VALUE", 0.1, 3600.0, 0.01, false);
-                PrimaryCCD.setMinMaxStep("CCD_BINNING", "HOR_BIN", 1, 4, 1, false);
-                PrimaryCCD.setMinMaxStep("CCD_BINNING", "VER_BIN", 1, 4, 1, false);
-                IUSaveText(&BayerT[0], "0");
-                IUSaveText(&BayerT[1], "0");
-                IUSaveText(&BayerT[2], "RGGB");
-                IDSetText(&BayerTP, nullptr);
+                PrimaryCCD.setMinMaxStep("CCD_BINNING", "HOR_BIN", 1, frelit::MAIN_MAX_BIN, 1, false);
+                PrimaryCCD.setMinMaxStep("CCD_BINNING", "VER_BIN", 1, frelit::MAIN_MAX_BIN, 1, false);
             } else if (raw_guide_) {
                 SetCCDParams(frelit::MAIN_WIDTH, frelit::GUIDE_ROWS, 16, 4.78f, 4.78f);
                 PrimaryCCD.setMinMaxStep("CCD_EXPOSURE", "CCD_EXPOSURE_VALUE", 0.1, 10.0, 0.01, false);
-                IUSaveText(&BayerT[0], "0");
-                IUSaveText(&BayerT[1], "0");
-                IUSaveText(&BayerT[2], "RGGB");
-                IDSetText(&BayerTP, nullptr);
             } else {
                 const int gw = frelit::MAIN_WIDTH / 2;
                 const int gh = frelit::GUIDE_ROWS / 2 + 2 * GUIDE_PAD_Y; // 240
                 SetCCDParams(gw, gh, 16, 9.56f, 9.56f);
                 PrimaryCCD.setMinMaxStep("CCD_EXPOSURE", "CCD_EXPOSURE_VALUE", 0.1, 10.0, 0.01, false);
             }
+            if (is_main_ || raw_guide_) {
+#if INDI_VERSION_MAJOR > 2 || (INDI_VERSION_MAJOR == 2 && INDI_VERSION_MINOR >= 1)
+                BayerTP[CFA_OFFSET_X].setText("0");
+                BayerTP[CFA_OFFSET_Y].setText("0");
+                BayerTP[CFA_TYPE].setText("RGGB");
+                BayerTP.apply();
+#else
+                IUSaveText(&BayerT[0], "0");
+                IUSaveText(&BayerT[1], "0");
+                IUSaveText(&BayerT[2], "RGGB");
+                IDSetText(&BayerTP, nullptr);
+#endif
+            }
             PrimaryCCD.setNAxis(2);
             defineProperty(GainNP);
+#if INDI_VERSION_MAJOR > 2 || (INDI_VERSION_MAJOR == 2 && INDI_VERSION_MINOR >= 1)
+            TemperatureNP.setPermission(IP_RO);
+            TemperatureNP[0].setValue(FReLITController::Instance().LastTempC());
+            TemperatureNP.setState(IPS_OK);
+            defineProperty(TemperatureNP);
+#else
             TemperatureNP.p = IP_RO;
             TemperatureN[0].value = FReLITController::Instance().LastTempC();
             TemperatureNP.s = IPS_OK;
             defineProperty(&TemperatureNP);
+#endif
         } else {
             deleteProperty(GainNP);
+#if INDI_VERSION_MAJOR > 2 || (INDI_VERSION_MAJOR == 2 && INDI_VERSION_MINOR >= 1)
+            deleteProperty(TemperatureNP);
+#else
             deleteProperty(TemperatureNP.name);
+#endif
         }
         return true;
     }
@@ -266,7 +285,7 @@ public:
 
     bool UpdateCCDBin(int binx, int /*biny*/) override {
         if (!is_main_) return true;
-        int b = std::clamp(binx, 1, 4);
+        int b = std::clamp(binx, 1, frelit::MAIN_MAX_BIN);
         PrimaryCCD.setBin(b, b);
         int subW = PrimaryCCD.getSubW();
         int subH = PrimaryCCD.getSubH();
@@ -281,8 +300,8 @@ public:
 
         if (is_main_) {
             int bin = std::max(1, PrimaryCCD.getBinX());
-            int sx = PrimaryCCD.getSubX() / bin;
-            int sy = PrimaryCCD.getSubY() / bin;
+            int sx = PrimaryCCD.getSubX();
+            int sy = PrimaryCCD.getSubY();
             int nx = PrimaryCCD.getSubW() / bin;
             int ny = PrimaryCCD.getSubH() / bin;
             if (!FReLITController::Instance().RequestMainExposure(dur, sx, sy, nx, ny, bin)) {
@@ -314,11 +333,19 @@ public:
 
     void OnTemperatureUpdate(double temp_c) {
         if (isConnected()) {
+#if INDI_VERSION_MAJOR > 2 || (INDI_VERSION_MAJOR == 2 && INDI_VERSION_MINOR >= 1)
+            if (std::fabs(TemperatureNP[0].getValue() - temp_c) >= 0.1) {
+                TemperatureNP[0].setValue(temp_c);
+                TemperatureNP.setState(IPS_OK);
+                TemperatureNP.apply();
+            }
+#else
             if (std::fabs(TemperatureN[0].value - temp_c) >= 0.1) {
                 TemperatureN[0].value = temp_c;
                 TemperatureNP.s = IPS_OK;
                 IDSetNumber(&TemperatureNP, nullptr);
             }
+#endif
         }
     }
 
@@ -445,8 +472,8 @@ void FReLITController::HardwareLoop() {
             if (open_pending_) {
                 do_open = true;
                 open_pending_ = false;
-                init_gg = guide_gain_;
                 init_mg = main_gain_;
+                init_gg = frelit::MAIN_ONLY ? init_mg : guide_gain_;
             } else if (close_pending_) {
                 do_close = true;
                 close_pending_ = false;
@@ -491,7 +518,7 @@ void FReLITController::HardwareLoop() {
         {
             std::lock_guard<std::mutex> lk(mu_);
             mg = main_gain_;
-            gg = guide_gain_;
+            gg = frelit::MAIN_ONLY ? mg : guide_gain_;
             if (main_abort_) {
                 main_abort_ = false;
                 main_req_ = false;
@@ -529,7 +556,7 @@ void FReLITController::HardwareLoop() {
             {
                 std::lock_guard<std::mutex> lk(mu_);
                 mg = main_gain_;
-                gg = guide_gain_;
+                gg = frelit::MAIN_ONLY ? mg : guide_gain_;
             }
             int64_t t0 = frelit::NowMs();
             frelit::MboxStatus st;
@@ -693,8 +720,10 @@ struct SignalRegistrar {
 };
 static SignalRegistrar g_sig_reg;
 
-// Automatically registered into INDI 2.0.8 libindidriver device registry
+// Register the devices exposed by this executable.
 static std::unique_ptr<FReLITCamera> g_main_camera(new FReLITCamera(true));
+#ifndef FRELIT_MAIN_ONLY
 static std::unique_ptr<FReLITCamera> g_guide_camera(new FReLITCamera(false));
+#endif
 
 } // namespace

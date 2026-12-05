@@ -106,14 +106,14 @@ std::string D5100UsbHardware::FindPayloadPath(const std::string& explicit_path) 
     }
     std::vector<std::string> candidates;
     if (!exe_dir.empty()) {
-        candidates.push_back(exe_dir + "/vcmos_d5100_raw14.bin");
-        candidates.push_back(exe_dir + "/../firmware/vcmos_d5100_raw14.bin");
-        candidates.push_back(exe_dir + "/../share/indi/vcmos_d5100_raw14.bin");
+        candidates.push_back(exe_dir + "/" + PAYLOAD_NAME);
+        candidates.push_back(exe_dir + "/../firmware/" + PAYLOAD_NAME);
+        candidates.push_back(exe_dir + "/../share/indi/" + PAYLOAD_NAME);
     }
-    candidates.push_back("/opt/quarcs/indi-2.0.8/share/indi/vcmos_d5100_raw14.bin");
-    candidates.push_back("/usr/share/indi/vcmos_d5100_raw14.bin");
-    candidates.push_back("/usr/local/share/indi/vcmos_d5100_raw14.bin");
-    candidates.push_back("vcmos_d5100_raw14.bin");
+    candidates.push_back(std::string("/opt/quarcs/indi-2.0.8/share/indi/") + PAYLOAD_NAME);
+    candidates.push_back(std::string("/usr/share/indi/") + PAYLOAD_NAME);
+    candidates.push_back(std::string("/usr/local/share/indi/") + PAYLOAD_NAME);
+    candidates.push_back(PAYLOAD_NAME);
     for (const auto& c : candidates) {
         if (FileExists(c)) return c;
     }
@@ -494,7 +494,7 @@ bool D5100UsbHardware::Open(int init_guide_gain, int init_main_gain) {
 
     std::string ppath = FindPayloadPath(payload_path_);
     if (ppath.empty()) {
-        last_error_ = "Cannot locate vcmos_d5100_raw14.bin (set FRELIT_PAYLOAD or copy next to binary)";
+        last_error_ = std::string("Cannot locate ") + PAYLOAD_NAME + " (set FRELIT_PAYLOAD or copy next to binary)";
         return false;
     }
     {
@@ -719,19 +719,19 @@ void D5100UsbHardware::MakeMockFrame(int w, int h, bool is_main, double dur_sec,
 
 bool D5100UsbHardware::ReadMainFrame(int start_x, int start_y, int num_x, int num_y, int bin,
                                      double mock_dur_sec, std::vector<uint16_t>& out) {
+    if (bin < 1 || bin > MAIN_MAX_BIN || start_x < 0 || start_x >= MAIN_WIDTH ||
+        start_y < 0 || start_y >= MAIN_HEIGHT || num_x < 1 || num_y < 1 ||
+        num_x > (MAIN_WIDTH - start_x) / bin || num_y > (MAIN_HEIGHT - start_y) / bin) {
+        last_error_ = "Main readout window is outside the active image area";
+        return false;
+    }
     if (mock_mode_) {
         MakeMockFrame(num_x, num_y, true, mock_dur_sec, out);
         return true;
     }
-    if (bin < 1) bin = 1;
-    int raw_row_start = start_y * bin;
-    int raw_row_count = num_y * bin;
-    if (raw_row_start + raw_row_count > MAIN_HEIGHT) {
-        raw_row_count = std::max(0, MAIN_HEIGHT - raw_row_start);
-    }
     std::vector<uint8_t> raw;
-    uint32_t addr = MAIN_BUF + (MAIN_ROW0 + static_cast<uint32_t>(raw_row_start)) * RAW_STRIDE16;
-    if (!MemRead(addr, static_cast<uint32_t>(raw_row_count) * RAW_STRIDE16, raw)) return false;
+    uint32_t addr = MAIN_BUF + static_cast<uint32_t>(MAIN_ROW0 + start_y) * RAW_STRIDE16;
+    if (!MemRead(addr, static_cast<uint32_t>(num_y * bin) * RAW_STRIDE16, raw)) return false;
 
     out.assign(static_cast<size_t>(num_x) * static_cast<size_t>(num_y), 0);
     if (bin == 1) {
@@ -739,7 +739,7 @@ bool D5100UsbHardware::ReadMainFrame(int start_x, int start_y, int num_x, int nu
             const uint8_t* row = raw.data() + static_cast<size_t>(y) * RAW_STRIDE16;
             uint16_t* dst = out.data() + static_cast<size_t>(y) * num_x;
             for (int x = 0; x < num_x; ++x) {
-                int sx = start_x + x;
+                int sx = MAIN_COL0 + start_x + x;
                 dst[x] = static_cast<uint16_t>(((row[2 * sx] << 8) | row[2 * sx + 1]) & 0x3FFF);
             }
         }
@@ -747,18 +747,17 @@ bool D5100UsbHardware::ReadMainFrame(int start_x, int start_y, int num_x, int nu
         for (int y = 0; y < num_y; ++y) {
             uint16_t* dst = out.data() + static_cast<size_t>(y) * num_x;
             for (int x = 0; x < num_x; ++x) {
-                int sum = 0, cnt = 0;
-                int bx = (start_x + x) * bin;
+                int sum = 0;
+                int bx = MAIN_COL0 + start_x + x * bin;
                 int by = y * bin;
-                for (int dy = 0; dy < bin && (by + dy) < raw_row_count; ++dy) {
+                for (int dy = 0; dy < bin; ++dy) {
                     const uint8_t* row = raw.data() + static_cast<size_t>(by + dy) * RAW_STRIDE16;
-                    for (int dx = 0; dx < bin && (bx + dx) < MAIN_WIDTH; ++dx) {
+                    for (int dx = 0; dx < bin; ++dx) {
                         int sx = bx + dx;
                         sum += ((row[2 * sx] << 8) | row[2 * sx + 1]) & 0x3FFF;
-                        ++cnt;
                     }
                 }
-                dst[x] = static_cast<uint16_t>(cnt > 0 ? (sum / cnt) : 0);
+                dst[x] = static_cast<uint16_t>(sum / (bin * bin));
             }
         }
     }

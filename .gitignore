@@ -3,5 +3,8 @@ __pycache__/
 alpaca/bin/
 indi/d5100_libusb_test
 indi/indi_frelit_d5100
+indi/indi_frelit_d5100_main
+indi/vcmos_d5100_main_raw14.bin
+indi/vcmos_d5100_main_raw14.json
 captures/
 *.fits

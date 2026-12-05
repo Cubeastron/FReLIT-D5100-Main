@@ -1,6 +1,28 @@
-# FReLIT-CMOS Native Linux `libusb-1.0` + INDI Dual-Camera Driver
+# FReLIT-CMOS Native Linux INDI Drivers
 
-Native Linux C++17 host controller and **INDI 2.0+** dual-CCD driver for a stock **Nikon D5100** (`v1.01b` / Sony IMX071).
+Native Linux C++17 host controller and **INDI 2.0+** drivers for a stock **Nikon D5100** (`v1.01b` / Sony IMX071).
+
+## Single full-frame camera
+
+`indi_frelit_d5100_main` exposes **FReLIT D5100 Full Frame**, one INDI camera with `4928 × 3264` native 14-bit RGGB in a 16-bit FITS container. The driver supports `0.1–3600 s` exposures, analog gain, ROI, and binning. `make` also builds the matching RAM payload, which places the sensor sleep latch above the output crop.
+
+```bash
+make -C indi main
+sudo make -C indi install-main
+```
+
+For a native installation, use the D5100 udev rule described below. Select **FReLIT D5100 Full Frame** as the camera in an Ekos profile. On an RDK X5 with the existing KStars Flatpak INDI registry and host libraries, use the Flatpak installer as your desktop user:
+
+```bash
+make -C indi main INDI_PREFIX=/usr
+sh indi/install-rdk-x5-main.sh
+```
+
+Reopen KStars to load the new entry, then choose **CCDs → Others → FReLIT D5100 Full Frame** in the local profile editor. The full-frame and dual-camera entries can coexist. Disconnect the D5100 from any other camera driver before connecting this one.
+
+For an offline check, run `FRELIT_MOCK=1 indiserver -v ./indi/indi_frelit_d5100_main`. The full-frame binary resolves `vcmos_d5100_main_raw14.bin` next to the executable or in the INDI data directory.
+
+## Dual-camera driver
 
 Over a single USB cable (no `gphoto2`, no firmware ROM flashing), `indi_frelit_d5100` exposes **two independent standard `INDI::CCD` devices** from one physical sensor:
 

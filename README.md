@@ -23,6 +23,8 @@ Derived from [Narrowcat/FReLIT-CMOS](https://github.com/Narrowcat/FReLIT-CMOS), 
 
 **FReLIT-CMOS** is a non-commercial open-source firmware and sensor-timing research project for off-the-shelf consumer DSLRs, initially verified on a stock **Nikon D5100** (**Sony IMX071** 16.2 MP APS-C sensor, 4.78 µm pixel pitch, RGGB Bayer array, official firmware `v1.01b`).
 
+The Linux build also offers **FReLIT D5100 Full Frame** as a single `4928 × 3264` INDI camera for KStars/Ekos, including RDK X5 with KStars Flatpak. [Linux full-frame setup](indi/README.md#single-full-frame-camera)
+
 Without custom silicon, circuit modification, or camera firmware ROM patching, FReLIT-CMOS loads a 1.7 KB control program into volatile camera RAM during Live View to take over the sensor bus, inject on-demand row-band readout and sleep commands, and apply the camera's native 14-bit still-capture hardware parameters—enabling one physical sensor to serve multiple independent exposure tasks for **computational imaging, multi-scale HDR, and open-protocol scientific imaging experiments**.
 
 <p align="center">
@@ -76,7 +78,7 @@ On exit, all hardware parameters, interrupts, and RAM buffers are restored verba
 
 ## Linux INDI dual-camera driver and upstream demonstrations
 
-The Linux INDI driver uses the upstream two-band layout.
+The separate Linux dual-camera driver uses the upstream two-band layout.
 
 | Logical Device | Default Output (Editable in `build_payload.py`) | Exposure & Gain Control | Typical Role |
 |---|---|---|---|

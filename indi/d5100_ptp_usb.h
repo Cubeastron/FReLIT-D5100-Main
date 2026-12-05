@@ -25,9 +25,17 @@ static constexpr uint32_t MBOX_ADDR     = 0xEF560000U;
 
 static constexpr uint32_t RAW_WIDTH     = 4992U;
 static constexpr uint32_t RAW_STRIDE16  = 9984U; // 4992 * 2 bytes (14-bit BE uint16)
-static constexpr uint32_t MAIN_ROW0     = 368U;
+#ifdef FRELIT_MAIN_ONLY
+static constexpr bool MAIN_ONLY = true;
+#else
+static constexpr bool MAIN_ONLY = false;
+#endif
+static constexpr int      MAIN_COL0     = MAIN_ONLY ? 8 : 0;
+static constexpr int      MAIN_ROW0     = MAIN_ONLY ? 8 : 368;
 static constexpr int      MAIN_WIDTH    = 4928;
-static constexpr int      MAIN_HEIGHT   = 2912;
+static constexpr int      MAIN_HEIGHT   = MAIN_ONLY ? 3264 : 2912;
+static constexpr int      MAIN_MAX_BIN  = 4;
+static constexpr const char* PAYLOAD_NAME = MAIN_ONLY ? "vcmos_d5100_main_raw14.bin" : "vcmos_d5100_raw14.bin";
 static constexpr int      GUIDE_ROWS    = 240;
 static constexpr uint32_t GUIDE_FM      = 10U;   // ~20 ms s2 settle -> ~100 ms 14-bit Guide readout
 
@@ -65,7 +73,7 @@ public:
 
     bool ExecMbox(uint32_t cmd, uint32_t n, uint32_t g_apgc, uint32_t m_apgc, MboxStatus* out = nullptr);
 
-    // Returns native 14-bit (0..16383) uint16 pixels in standard row-major y * num_x + x
+    // Start coordinates are unbinned and relative to the active crop. Output dimensions are binned.
     bool ReadMainFrame(int start_x, int start_y, int num_x, int num_y, int bin,
                        double mock_dur_sec, std::vector<uint16_t>& out);
 
