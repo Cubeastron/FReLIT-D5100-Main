@@ -4,6 +4,8 @@ Native Linux C++17 host controller and **INDI 2.0+** drivers for a stock **Nikon
 
 ## Single full-frame camera
 
+For a new installation, see the [step-by-step guide](../docs/installation.md), including [building the RDK X5 Flatpak registry from scratch](../docs/installation.md#rdk-x5-with-kstars-flatpak) and [AI-assisted setup](../docs/installation.md#ai-assisted-installation). [简体中文](../docs/installation.zh-CN.md)
+
 `indi_frelit_d5100_main` exposes **FReLIT D5100 Full Frame**, one INDI camera with `4928 × 3264` native 14-bit RGGB in a 16-bit FITS container. The driver supports `0.1–3600 s` exposures, analog gain, ROI, and binning. `make` also builds the matching RAM payload, which places the sensor sleep latch above the output crop.
 
 ```bash

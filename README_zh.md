@@ -4,9 +4,9 @@
 
 *Firmware-defined Regional Light Integration Timing*
 
-### Nikon D5100 · Windows 单主摄全幅采集
+### Nikon D5100 · Windows 与 Linux 单主摄全幅采集
 
-[English](README.md) | [简体中文](README_zh.md)
+[English](README.md) | [简体中文](README_zh.md) | [Installation](docs/installation.md) | [安装说明](docs/installation.zh-CN.md)
 
 <p align="center">
   <a href="#实现原理"><img height="20" src="https://img.shields.io/badge/RAW-原生_14--bit-1d4ed8?style=flat-square" alt="原生 14-bit RAW"></a>
@@ -19,11 +19,11 @@
 
 ---
 
-本项目派生自 [Narrowcat/FReLIT-CMOS](https://github.com/Narrowcat/FReLIT-CMOS)。Windows ASCOM Alpaca 只发布 `camera/0`（`VirtualCMOS D5100 Main (14-bit)`），输出 **`4928 × 3264` 原生 14 位 RGGB**，涵盖原导星区。支持 N.I.N.A.、ROI、2×2 合并和 FITS 采集。下方的分区实拍来自上游项目。 [Windows 快速开始](#windowsascom-alpaca--独立-fits-cli)
+本项目派生自 [Narrowcat/FReLIT-CMOS](https://github.com/Narrowcat/FReLIT-CMOS)。Windows ASCOM Alpaca 只发布 `camera/0`（`VirtualCMOS D5100 Main (14-bit)`），输出 **`4928 × 3264` 原生 14 位 RGGB**，涵盖原导星区。支持 N.I.N.A.、ROI、2×2 合并和 FITS 采集。下方的分区实拍来自上游项目。 [Windows 安装](docs/installation.zh-CN.md#windows-与-nina)
 
 **FReLIT-CMOS** 是一个面向市售消费级单反相机的非商业开源固件与传感时序研究项目，首发验证机型为原厂 **Nikon D5100**（**Sony IMX071** 16.2 MP APS-C 传感器，4.78 µm 像元、RGGB 拜耳阵列，官方固件 `v1.01b`）。
 
-Linux 也提供 **FReLIT D5100 Full Frame**，作为一个 `4928 × 3264` 的 INDI 相机接入 KStars/Ekos。RDK X5 跑 KStars Flatpak 时可使用专用注册脚本。[Linux 单主摄安装](indi/README.md#single-full-frame-camera)
+Linux 也提供 **FReLIT D5100 Full Frame**，作为一个 `4928 × 3264` 的 INDI 相机接入 KStars/Ekos。RDK X5 跑 KStars Flatpak 时可使用专用注册脚本。[Linux 单主摄安装](docs/installation.zh-CN.md#rdk-x5-与-kstars-flatpak-本地模式)
 
 无需定制传感器芯片、改造电路或刷写机身固件，本项目在实时预览状态下向机身运行内存加载 1.7 KB 控制程序以接管传感器总线，按需下发行带读出与休眠指令，并切换至原厂静态拍照的原生 14-bit 硬件配置，使单颗市售传感器能够并行执行多个独立曝光任务（适用于计算成像、多尺度 HDR 与开放协议科学成像实验）。
 
@@ -107,43 +107,15 @@ Linux 的双相机驱动沿用上游的双行带配置。
 
 ## 快速开始
 
-**硬件前提**：运行尼康官方 `v1.01` 固件的原厂 Nikon D5100（模式拨盘置于 `M` 档，标准 USB 线连接，无需 SD 卡与第三方驱动）。
+准备原厂 Nikon D5100（已验证的固件指纹为 `v1.01b`），拨到 **M 档**，通过 USB 数据线连接。
 
-### Windows（ASCOM Alpaca / 独立 FITS CLI）
+- [Windows 与 N.I.N.A.](docs/installation.zh-CN.md#windows-与-nina) 使用 Alpaca 单主摄或 FITS 命令行。
+- [RDK X5 与 KStars Flatpak](docs/installation.zh-CN.md#rdk-x5-与-kstars-flatpak-本地模式) 将驱动加入 Ekos 本地列表并自动连接。
+- [Linux 原生 KStars](docs/installation.zh-CN.md#linux-原生-kstars) 安装原生 INDI 单主摄驱动。
+- [交给 AI 安装](docs/installation.zh-CN.md#交给-ai-安装) 提供可直接复制的操作提示词。
+- [上游 INDI 双相机安装](indi/README.md#dual-camera-driver) 用于原来的主摄加导星方案。
 
-需 Python 3 与 Windows 自带 `.NET 4.0`：
-
-```powershell
-# 1. 构建单主摄 Alpaca 桥接服务和全幅 RAM 载荷
-.\alpaca\build.ps1
-
-# 2a. 独立 FITS 实拍 CLI（需 numpy：pip install -r requirements.txt）
-python tools\capture_fits.py --auto-server --exp 2.0 --gain 100 --out captures
-
-# 2b. 或启动 ASCOM Alpaca 单主摄服务，直接接入 N.I.N.A. / SharpCap 等标准客户端
-.\alpaca\bin\VirtualCmosAlpaca.exe
-```
-
-Windows 从 `4992 × 3280` 的 RAW 缓冲区以 `(8, 8)` 为起点提取有效画幅，专用 RAM 载荷将休眠辅助窗口放在画幅之外，因此所有输出行共用一次曝光。更新后，按 `4928 × 3264` 尺寸采集校准帧。
-
-### Linux（原生 `libusb-1.0` + INDI / QUARCS / Ekos）
-
-```bash
-# 1. 编译运行期 RAM 载荷与原生 C++17 libusb + INDI 驱动
-python3 firmware/build_payload.py
-make -C indi && sudo make -C indi install
-
-# 2. 安装 udev 权限规则与 INDI 驱动清单（自定义 INDI_PREFIX 详见 indi/README.md）
-sudo install -m 0644 indi/99-frelit-d5100.rules /etc/udev/rules.d/
-sudo install -m 0644 indi/indi_frelit_d5100.xml /usr/share/indi/
-sudo udevadm control --reload-rules && sudo udevadm trigger
-
-# 3. 实机自检或经 indiserver / KStars / QUARCS 启动
-./indi/d5100_libusb_test --live
-indiserver -v indi_frelit_d5100
-```
-
-按 `Ctrl+C` 或断开全部客户端连接后，程序自动执行还原流程，使机身恢复至原厂待机态（`lv=0`）。
+单主摄从 `4992 × 3280` RAW 缓冲区以 `(8, 8)` 为起点提取有效画幅。请使用与 `4928 × 3264` 输出匹配的校准帧。
 
 ---
 

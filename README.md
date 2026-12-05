@@ -4,9 +4,9 @@
 
 *Firmware-defined Regional Light Integration Timing*
 
-### Nikon D5100 · Full-frame single-camera capture on Windows
+### Nikon D5100 · Full-frame single-camera capture on Windows and Linux
 
-[English](README.md) | [简体中文](README_zh.md)
+[English](README.md) | [简体中文](README_zh.md) | [Installation](docs/installation.md) | [安装说明](docs/installation.zh-CN.md)
 
 <p align="center">
   <a href="#how-it-works"><img height="20" src="https://img.shields.io/badge/RAW-Native_14--bit-1d4ed8?style=flat-square" alt="Native 14-bit RAW"></a>
@@ -19,11 +19,11 @@
 
 ---
 
-Derived from [Narrowcat/FReLIT-CMOS](https://github.com/Narrowcat/FReLIT-CMOS), this fork exposes one Windows ASCOM Alpaca device, `camera/0` (`VirtualCMOS D5100 Main (14-bit)`). It delivers **`4928 × 3264` native 14-bit RGGB**, including the former guide strip, with ROI, 2×2 binning, and FITS capture. The split-sensor demonstrations below are from upstream. [Windows quick start](#windows-ascom-alpaca--standalone-fits-cli)
+Derived from [Narrowcat/FReLIT-CMOS](https://github.com/Narrowcat/FReLIT-CMOS), this fork exposes one Windows ASCOM Alpaca device, `camera/0` (`VirtualCMOS D5100 Main (14-bit)`). It delivers **`4928 × 3264` native 14-bit RGGB**, including the former guide strip, with ROI, 2×2 binning, and FITS capture. The split-sensor demonstrations below are from upstream. [Windows installation](docs/installation.md#windows-and-nina)
 
 **FReLIT-CMOS** is a non-commercial open-source firmware and sensor-timing research project for off-the-shelf consumer DSLRs, initially verified on a stock **Nikon D5100** (**Sony IMX071** 16.2 MP APS-C sensor, 4.78 µm pixel pitch, RGGB Bayer array, official firmware `v1.01b`).
 
-The Linux build also offers **FReLIT D5100 Full Frame** as a single `4928 × 3264` INDI camera for KStars/Ekos, including RDK X5 with KStars Flatpak. [Linux full-frame setup](indi/README.md#single-full-frame-camera)
+The Linux build also offers **FReLIT D5100 Full Frame** as a single `4928 × 3264` INDI camera for KStars/Ekos, including RDK X5 with KStars Flatpak. [Linux full-frame setup](docs/installation.md#rdk-x5-with-kstars-flatpak)
 
 Without custom silicon, circuit modification, or camera firmware ROM patching, FReLIT-CMOS loads a 1.7 KB control program into volatile camera RAM during Live View to take over the sensor bus, inject on-demand row-band readout and sleep commands, and apply the camera's native 14-bit still-capture hardware parameters—enabling one physical sensor to serve multiple independent exposure tasks for **computational imaging, multi-scale HDR, and open-protocol scientific imaging experiments**.
 
@@ -107,43 +107,15 @@ The separate Linux dual-camera driver uses the upstream two-band layout.
 
 ## Quick Start
 
-**Prerequisites**: A stock **Nikon D5100 running official Nikon firmware `v1.01`** (mode dial set to `M`, standard USB cable, no SD card or third-party camera drivers needed).
+Use a stock Nikon D5100 with the verified firmware fingerprint for `v1.01b`, a USB data cable, and the mode dial set to **M**.
 
-### Windows (ASCOM Alpaca / Standalone FITS CLI)
+- [Windows and N.I.N.A.](docs/installation.md#windows-and-nina) for the single-camera Alpaca bridge or FITS CLI.
+- [RDK X5 with KStars Flatpak](docs/installation.md#rdk-x5-with-kstars-flatpak) for the local Ekos driver list and Auto Connect.
+- [Native KStars on Linux](docs/installation.md#native-kstars-on-linux) for the native INDI driver.
+- [AI-assisted installation](docs/installation.md#ai-assisted-installation) for a prompt you can give to an assistant with terminal access.
+- [Upstream dual-camera INDI setup](indi/README.md#dual-camera-driver) for Main plus Guide.
 
-Requires Python 3 and built-in Windows `.NET 4.0`:
-
-```powershell
-# 1. Build the single-camera Alpaca bridge and its full-frame RAM payload
-.\alpaca\build.ps1
-
-# 2a. Standalone FITS capture CLI (requires numpy: pip install -r requirements.txt)
-python tools\capture_fits.py --auto-server --exp 2.0 --gain 100 --out captures
-
-# 2b. Or launch the ASCOM Alpaca single-camera server for N.I.N.A. / SharpCap / any Alpaca client
-.\alpaca\bin\VirtualCmosAlpaca.exe
-```
-
-The Windows driver crops the `4992 × 3280` RAW buffer from `(8, 8)`. Its RAM payload places the sleep latch window above that crop, so every output row shares one exposure. Capture calibration frames at the new `4928 × 3264` dimensions.
-
-### Linux (Native `libusb-1.0` + INDI / QUARCS / Ekos)
-
-```bash
-# 1. Build the runtime RAM payload and native C++17 libusb + INDI driver
-python3 firmware/build_payload.py
-make -C indi && sudo make -C indi install
-
-# 2. Install udev rule & INDI manifest (see indi/README.md for custom INDI_PREFIX)
-sudo install -m 0644 indi/99-frelit-d5100.rules /etc/udev/rules.d/
-sudo install -m 0644 indi/indi_frelit_d5100.xml /usr/share/indi/
-sudo udevadm control --reload-rules && sudo udevadm trigger
-
-# 3. Verify live silicon or launch under indiserver / KStars / QUARCS
-./indi/d5100_libusb_test --live
-indiserver -v indi_frelit_d5100
-```
-
-Press `Ctrl+C` (or disconnect all clients) to cleanly restore the D5100 to stock standby (`lv=0`).
+The single-camera builds crop the `4992 × 3280` RAW buffer from `(8, 8)`. Use calibration frames that match the resulting `4928 × 3264` output.
 
 ---
 
