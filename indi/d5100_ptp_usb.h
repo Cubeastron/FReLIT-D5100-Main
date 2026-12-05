@@ -1,4 +1,4 @@
-// FReLIT-CMOS Nikon D5100 (v1.01b / Sony IMX071) Linux libusb-1.0 PTP/MTP Controller
+// Full-frame Nikon D5100 (v1.01b / Sony IMX071) PTP transport for Linux.
 // Implements the verified hardware contract (docs/hardware-contract.md) for Native 14-bit MODE 0 + PS06.
 #pragma once
 
@@ -19,25 +19,17 @@ static constexpr uint32_t PAYLOAD_ADDR  = 0xCE7509A0U;
 static constexpr uint32_t PAYLOAD_SIZE  = 0x700U;
 static constexpr uint32_t TRIGGER_ADDR  = 0x8FF6DBACU;
 static constexpr uint32_t PARAM_BASE    = 0x8FECC1FCU;
-static constexpr uint32_t GUIDE_BUF     = 0xE5DB1000U;
 static constexpr uint32_t MAIN_BUF      = 0xE7CEC000U;
 static constexpr uint32_t MBOX_ADDR     = 0xEF560000U;
 
 static constexpr uint32_t RAW_WIDTH     = 4992U;
 static constexpr uint32_t RAW_STRIDE16  = 9984U; // 4992 * 2 bytes (14-bit BE uint16)
-#ifdef FRELIT_MAIN_ONLY
-static constexpr bool MAIN_ONLY = true;
-#else
-static constexpr bool MAIN_ONLY = false;
-#endif
-static constexpr int      MAIN_COL0     = MAIN_ONLY ? 8 : 0;
-static constexpr int      MAIN_ROW0     = MAIN_ONLY ? 8 : 368;
+static constexpr int      MAIN_COL0     = 8;
+static constexpr int      MAIN_ROW0     = 8;
 static constexpr int      MAIN_WIDTH    = 4928;
-static constexpr int      MAIN_HEIGHT   = MAIN_ONLY ? 3264 : 2912;
+static constexpr int      MAIN_HEIGHT   = 3264;
 static constexpr int      MAIN_MAX_BIN  = 4;
-static constexpr const char* PAYLOAD_NAME = MAIN_ONLY ? "vcmos_d5100_main_raw14.bin" : "vcmos_d5100_raw14.bin";
-static constexpr int      GUIDE_ROWS    = 240;
-static constexpr uint32_t GUIDE_FM      = 10U;   // ~20 ms s2 settle -> ~100 ms 14-bit Guide readout
+static constexpr const char* PAYLOAD_NAME = "vcmos_d5100_main_raw14.bin";
 
 struct MboxStatus {
     uint32_t state      = 0; // 1=active, 2=err, 4=cleaned
@@ -63,24 +55,17 @@ public:
     D5100UsbHardware& operator=(const D5100UsbHardware&) = delete;
 
     void SetPayloadPath(const std::string& path) { payload_path_ = path; }
-    bool IsOpen() const { return is_open_; }
-    bool IsMock() const { return mock_mode_; }
     double LastTempC() const { return last_temp_c_; }
     const std::string& LastError() const { return last_error_; }
 
-    bool Open(int init_guide_gain = 0, int init_main_gain = 100);
+    bool Open(int gain = 100);
     void Close();
 
-    bool ExecMbox(uint32_t cmd, uint32_t n, uint32_t g_apgc, uint32_t m_apgc, MboxStatus* out = nullptr);
+    bool ExecMbox(uint32_t cmd, uint32_t count, uint32_t apgc, MboxStatus* out = nullptr);
 
     // Start coordinates are unbinned and relative to the active crop. Output dimensions are binned.
     bool ReadMainFrame(int start_x, int start_y, int num_x, int num_y, int bin,
                        double mock_dur_sec, std::vector<uint16_t>& out);
-
-    // If raw_guide=true: returns 4928 x GUIDE_ROWS (14-bit RGGB).
-    // If raw_guide=false: returns 2464 x (GUIDE_ROWS/2) 2x2 binned mono (14-bit).
-    bool ReadGuideFrame(int start_x, int start_y, int num_x, int num_y, bool raw_guide,
-                        double mock_dur_sec, std::vector<uint16_t>& out);
 
     static std::string FindPayloadPath(const std::string& explicit_path = "");
 
@@ -106,7 +91,7 @@ private:
     bool SetProp(uint32_t prop, const std::vector<uint8_t>& val);
     bool DeviceReady();
 
-    void MakeMockFrame(int w, int h, bool is_main, double dur_sec, std::vector<uint16_t>& out);
+    void MakeMockFrame(int w, int h, double dur_sec, std::vector<uint16_t>& out);
 
     bool mock_mode_ = false;
     bool is_open_ = false;

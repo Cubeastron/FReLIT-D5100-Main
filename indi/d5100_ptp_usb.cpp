@@ -1,4 +1,4 @@
-// FReLIT-CMOS Nikon D5100 (v1.01b / Sony IMX071) Linux libusb-1.0 PTP/MTP Controller
+// Full-frame Nikon D5100 (v1.01b / Sony IMX071) PTP over libusb.
 #include "d5100_ptp_usb.h"
 
 #include <libusb-1.0/libusb.h>
@@ -434,12 +434,12 @@ bool D5100UsbHardware::DeviceReady() {
     return false;
 }
 
-bool D5100UsbHardware::ExecMbox(uint32_t cmd, uint32_t n, uint32_t g_apgc, uint32_t m_apgc, MboxStatus* out) {
+bool D5100UsbHardware::ExecMbox(uint32_t cmd, uint32_t count, uint32_t apgc, MboxStatus* out) {
     if (mock_mode_) {
         if (out) {
             out->state = (cmd == 4) ? 4U : 1U;
             out->last_cmd = cmd;
-            out->dt_ms = (cmd == 2) ? 98U : 120U;
+            out->dt_ms = 120U;
             out->therm_raw = 0x01E0;
             out->lv_rem_sec = 30000U;
         }
@@ -448,9 +448,10 @@ bool D5100UsbHardware::ExecMbox(uint32_t cmd, uint32_t n, uint32_t g_apgc, uint3
     }
     uint8_t mb[16];
     PutBe32(mb + 0, cmd);
-    PutBe32(mb + 4, n);
-    PutBe32(mb + 8, g_apgc);
-    PutBe32(mb + 12, m_apgc);
+    PutBe32(mb + 4, count);
+    // Keep both gain fields in the on-camera mailbox ABI.
+    PutBe32(mb + 8, apgc);
+    PutBe32(mb + 12, apgc);
     if (!MemWrite(MBOX_ADDR, mb, sizeof(mb))) return false;
 
     uint8_t trig[4];
@@ -482,7 +483,7 @@ bool D5100UsbHardware::ExecMbox(uint32_t cmd, uint32_t n, uint32_t g_apgc, uint3
     return true;
 }
 
-bool D5100UsbHardware::Open(int init_guide_gain, int init_main_gain) {
+bool D5100UsbHardware::Open(int gain) {
     if (is_open_) return true;
     last_error_.clear();
 
@@ -596,7 +597,7 @@ bool D5100UsbHardware::Open(int init_guide_gain, int init_main_gain) {
         if (MemRead(MBOX_ADDR + 0x10CU, 4, act) && act.size() >= 4 && Be32(act.data()) == 1U) {
             std::fprintf(stderr, "[frelit] Stale resident MODE 0 session detected; running CMD_CLEANUP auto-recovery...\n");
             MboxStatus cst;
-            if (ExecMbox(4, 0, 0, 0, &cst)) {
+            if (ExecMbox(4, 0, 0, &cst)) {
                 lv_started_ = true;
                 SleepMs(350);
                 std::fprintf(stderr, "[frelit] Stale resident session recovered to MODE 1.\n");
@@ -619,7 +620,7 @@ bool D5100UsbHardware::Open(int init_guide_gain, int init_main_gain) {
         }
 
         MboxStatus st;
-        if (!ExecMbox(1, 1, GainToApgc(init_guide_gain), GainToApgc(init_main_gain), &st)) {
+        if (!ExecMbox(1, 1, GainToApgc(gain), &st)) {
             Close();
             return false;
         }
@@ -643,7 +644,7 @@ void D5100UsbHardware::Close() {
     if (usb_dev_) {
         if (resident_active_) {
             MboxStatus st;
-            if (ExecMbox(4, 0, 0, 0, &st)) {
+            if (ExecMbox(4, 0, 0, &st)) {
                 resident_active_ = false;
                 std::fprintf(stderr, "[frelit] CMD_CLEANUP ok (MODE 1 + EI_SEL2 + 6700 + IRQs restored).\n");
             } else {
@@ -677,29 +678,26 @@ void D5100UsbHardware::Close() {
     is_open_ = false;
 }
 
-void D5100UsbHardware::MakeMockFrame(int w, int h, bool is_main, double dur_sec, std::vector<uint16_t>& out) {
+void D5100UsbHardware::MakeMockFrame(int w, int h, double dur_sec, std::vector<uint16_t>& out) {
     out.assign(static_cast<size_t>(w) * static_cast<size_t>(h), 0);
     ++mock_seq_;
     double scale = std::min(1.0, std::max(0.05, dur_sec / 2.0));
-    uint32_t seed = static_cast<uint32_t>(mock_seq_ * 2654435761U + (is_main ? 101U : 202U));
+    uint32_t seed = static_cast<uint32_t>(mock_seq_ * 2654435761U + 101U);
     auto next_noise = [&]() -> int {
         seed = seed * 1664525U + 1013904223U;
         return static_cast<int>((seed >> 24) & 31) - 16;
     };
-    const int bg = is_main ? 420 : 380;
+    const int bg = 420;
     for (int i = 0; i < w * h; ++i) {
         int v = bg + next_noise();
         out[i] = static_cast<uint16_t>(std::clamp(v, 0, 16383));
     }
-    // Synthetic guide/main stars (smoothly drifting slightly per frame for guiding tests!)
-    double dx = is_main ? 0.0 : (std::sin(mock_seq_ * 0.35) * 1.8);
-    double dy = is_main ? 0.0 : (std::cos(mock_seq_ * 0.27) * 1.2);
-    const int nstars = is_main ? 24 : 8;
+    const int nstars = 24;
     for (int s = 0; s < nstars; ++s) {
-        double cx = ((s * 977 + 313) % std::max(1, w - 80)) + 40.0 + dx;
-        double cy = ((s * 571 + 73) % std::max(1, h - 40)) + 20.0 + dy;
+        double cx = ((s * 977 + 313) % std::max(1, w - 80)) + 40.0;
+        double cy = ((s * 571 + 73) % std::max(1, h - 40)) + 20.0;
         double peak = (3500.0 + (s % 5) * 2200.0) * scale;
-        double sigma = is_main ? 2.4 : 1.9;
+        const double sigma = 2.4;
         int rad = static_cast<int>(sigma * 4.0) + 1;
         int x0 = std::max(0, static_cast<int>(cx) - rad);
         int x1 = std::min(w - 1, static_cast<int>(cx) + rad);
@@ -726,7 +724,7 @@ bool D5100UsbHardware::ReadMainFrame(int start_x, int start_y, int num_x, int nu
         return false;
     }
     if (mock_mode_) {
-        MakeMockFrame(num_x, num_y, true, mock_dur_sec, out);
+        MakeMockFrame(num_x, num_y, mock_dur_sec, out);
         return true;
     }
     std::vector<uint8_t> raw;
@@ -758,47 +756,6 @@ bool D5100UsbHardware::ReadMainFrame(int start_x, int start_y, int num_x, int nu
                     }
                 }
                 dst[x] = static_cast<uint16_t>(sum / (bin * bin));
-            }
-        }
-    }
-    return true;
-}
-
-bool D5100UsbHardware::ReadGuideFrame(int start_x, int start_y, int num_x, int num_y, bool raw_guide,
-                                      double mock_dur_sec, std::vector<uint16_t>& out) {
-    if (mock_mode_) {
-        MakeMockFrame(num_x, num_y, false, mock_dur_sec, out);
-        return true;
-    }
-    std::vector<uint8_t> raw;
-    if (!MemRead(GUIDE_BUF, static_cast<uint32_t>(GUIDE_ROWS) * RAW_STRIDE16, raw)) return false;
-
-    out.assign(static_cast<size_t>(num_x) * static_cast<size_t>(num_y), 0);
-    if (raw_guide) {
-        for (int y = 0; y < num_y && (start_y + y) < GUIDE_ROWS; ++y) {
-            const uint8_t* row = raw.data() + static_cast<size_t>(start_y + y) * RAW_STRIDE16;
-            uint16_t* dst = out.data() + static_cast<size_t>(y) * num_x;
-            for (int x = 0; x < num_x && (start_x + x) < MAIN_WIDTH; ++x) {
-                int sx = start_x + x;
-                dst[x] = static_cast<uint16_t>(((row[2 * sx] << 8) | row[2 * sx + 1]) & 0x3FFF);
-            }
-        }
-    } else {
-        // 2x2 Bayer -> 2464 x 120 native 14-bit mono (plus optional cropping)
-        const int max_w = MAIN_WIDTH / 2;
-        const int max_h = GUIDE_ROWS / 2;
-        for (int y = 0; y < num_y && (start_y + y) < max_h; ++y) {
-            int sy = start_y + y;
-            const uint8_t* r0 = raw.data() + static_cast<size_t>(2 * sy) * RAW_STRIDE16;
-            const uint8_t* r1 = raw.data() + static_cast<size_t>(2 * sy + 1) * RAW_STRIDE16;
-            uint16_t* dst = out.data() + static_cast<size_t>(y) * num_x;
-            for (int x = 0; x < num_x && (start_x + x) < max_w; ++x) {
-                int sx = 2 * (start_x + x);
-                int p00 = ((r0[2 * sx] << 8) | r0[2 * sx + 1]) & 0x3FFF;
-                int p01 = ((r0[2 * sx + 2] << 8) | r0[2 * sx + 3]) & 0x3FFF;
-                int p10 = ((r1[2 * sx] << 8) | r1[2 * sx + 1]) & 0x3FFF;
-                int p11 = ((r1[2 * sx + 2] << 8) | r1[2 * sx + 3]) & 0x3FFF;
-                dst[x] = static_cast<uint16_t>((p00 + p01 + p10 + p11 + 2) >> 2);
             }
         }
     }

@@ -4,10 +4,8 @@ Hardware-verified on Nikon D5100 / Sony IMX071 silicon:
   - Native 14-bit ADC unlock: IMX071 Still MODE 0 (22-reg diff, reg 0x00 = 0x04) + EI-155 EI_STILL
     (18 words from camera ROM 0x8FECD914, HMAX = 35.0 us, ~122 ms/frame) + EXPEED 2 D2/D3 16-bit BE DMA
     (0x4C2C, D250 = 0x2700 [9984 B/row], D274 = 0x2800, C040 = 0x3FFF, 670001F8..210 = 1.0x unity).
-  - Dummy keep-alive: 04 01 SHR=0 latches SHR=0 before PS06 PowerSave sleep. The dual-zone
-    build uses WIN_START=74, WIN_H=64. The Windows full-frame build moves the latch to a
-    four-row leading window (WIN_START=64, WIN_H=4) outside the host crop starting at RAW row 8.
-  - Zone 1 (Guide CMOS, 14-bit): 04 01 SHR=1 WIN_START=160 WIN_H=256 -> rows 98..353 -> GUIDE_BUF (Slot 3).
+  - Sleep latch: 04 01 SHR=0 uses a four-row leading window (WIN_START=64, WIN_H=4)
+    before PS06 PowerSave, above the active crop that starts at RAW row 8.
   - Main (14-bit): 04 00 SHR=1 reads the full 4992x3280 BE16 array into MAIN_BUF (Slot 4).
   - Self-contained CMD_CLEANUP restores IMX071 MODE 1, EI_SEL2 (ROM 0x8FECDA70), original 670001F8..210,
     C040 = 0x3FFC, native LV Slot 5 D2/D3, APGC = 0, irq31/53, and TCB17/18 (zero flash modification).
@@ -55,14 +53,13 @@ PAIRS_M1 = bytes.fromhex(
 )
 
 
-def sections(addr, main_only):
+def sections(addr):
     hlp = FR80Code(addr["helpers"])
     # +0 : pkt_full_rst   [04 00, SVR=0, SPL=0, SHR=1]
     hlp.b += bytes.fromhex("040000000000010000000000")
-    # +12: pkt_dummy_ka: latch SHR=0 in a leading window outside the Windows crop.
-    dummy_window = "040100000000000040000400" if main_only else "04010000000000004a004000"
-    hlp.b += bytes.fromhex(dummy_window)
-    # +24: pkt_guide_win  [04 01, SVR=0, SPL=0, SHR=1, WIN_START=160, WIN_H=256]
+    # +12: latch SHR=0 in a leading window outside the active crop.
+    hlp.b += bytes.fromhex("040100000000000040000400")
+    # +24: retained operation 2 packet keeps the verified FR80 payload byte-identical.
     hlp.b += bytes.fromhex("0401000000000100a0000001")
     # +36: pkt_m1_rst     [14 00, SVR=0, SPL=0, SHR=1]
     hlp.b += bytes.fromhex("140000000000010000000000")
@@ -315,7 +312,7 @@ def sections(addr, main_only):
     m.label("cd_done")
     m.jump("done_active")
 
-    # CMD 2: GUIDE_EXPOSURE (14-bit)
+    # CMD 2: retained for byte-identical payload layout. Full-frame hosts never issue it.
     m.label("cmd_guide")
     rel_call(m, wake_ps06_at)
     m.ldi(2, MBOX + 0x08); m.w(0x0421); rel_call(m, set_apgc_at)
@@ -414,11 +411,11 @@ def sections(addr, main_only):
     return {"main": m, "helpers": hlp, "irq31": q31, "irq53": q53}
 
 
-def build_blob(main_only=False):
+def build_blob():
     order = ["main", "helpers", "irq31", "irq53"]
     addr = {k: BASE for k in order}
     for _ in range(12):
-        secs = sections(addr, main_only)
+        secs = sections(addr)
         nxt = {}
         cur = BASE
         for k in order:
@@ -427,7 +424,7 @@ def build_blob(main_only=False):
         if nxt == addr:
             break
         addr = nxt
-    secs = sections(addr, main_only)
+    secs = sections(addr)
     total = (addr["irq53"] - BASE) + len(secs["irq53"].b)
     assert total <= RESULT - BASE, f"Blob too large: {total} > {RESULT - BASE}"
     blob = bytearray(0x700)
@@ -440,12 +437,12 @@ def build_blob(main_only=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--main-only", action="store_true", help="Build the Windows full-frame payload")
+    # Keep the old full-frame build command working.
+    parser.add_argument("--main-only", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--output", type=Path, help="Write the payload to this file")
     args = parser.parse_args()
-    name = "vcmos_d5100_main_raw14.bin" if args.main_only else "vcmos_d5100_raw14.bin"
-    output = args.output or Path(__file__).with_name(name)
-    blob, total, layout = build_blob(main_only=args.main_only)
+    output = args.output or Path(__file__).with_name("vcmos_d5100_main_raw14.bin")
+    blob, total, layout = build_blob()
     sha = hashlib.sha256(blob).hexdigest()
     output.write_bytes(blob)
     meta = {

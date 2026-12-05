@@ -23,7 +23,7 @@ Copy-Item -Force $typesDll (Join-Path $binDir "Interop.PortableDeviceTypesLib.dl
 
 $payloadBuilder = Join-Path $rootDir "firmware\build_payload.py"
 $payloadPath = Join-Path $binDir "vcmos_d5100_main_raw14.bin"
-& python -B $payloadBuilder --main-only --output $payloadPath
+& python -B $payloadBuilder --output $payloadPath
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 $src = Join-Path $alpacaDir "VirtualCmosAlpaca.cs"
