@@ -112,9 +112,8 @@ Linux INDI 驱动沿用上游的双行带配置。
 需 Python 3 与 Windows 自带 `.NET 4.0`：
 
 ```powershell
-# 1. 编译运行期 RAM 载荷（Python 3 标准库）与单主摄 Alpaca 桥接服务
-python firmware\build_payload.py
-powershell -ExecutionPolicy Bypass -File alpaca\build.ps1
+# 1. 构建单主摄 Alpaca 桥接服务和全幅 RAM 载荷
+.\alpaca\build.ps1
 
 # 2a. 独立 FITS 实拍 CLI（需 numpy：pip install -r requirements.txt）
 python tools\capture_fits.py --auto-server --exp 2.0 --gain 100 --out captures
@@ -123,7 +122,7 @@ python tools\capture_fits.py --auto-server --exp 2.0 --gain 100 --out captures
 .\alpaca\bin\VirtualCmosAlpaca.exe
 ```
 
-Windows 从 `4992 × 3280` 的 RAW 缓冲区以 `(8, 8)` 为起点提取有效画幅。更新后，按 `4928 × 3264` 尺寸采集校准帧。
+Windows 从 `4992 × 3280` 的 RAW 缓冲区以 `(8, 8)` 为起点提取有效画幅，专用 RAM 载荷将休眠辅助窗口放在画幅之外，因此所有输出行共用一次曝光。更新后，按 `4928 × 3264` 尺寸采集校准帧。
 
 ### Linux（原生 `libusb-1.0` + INDI / QUARCS / Ekos）
 

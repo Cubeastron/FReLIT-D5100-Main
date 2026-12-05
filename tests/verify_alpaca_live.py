@@ -123,7 +123,7 @@ def take_exposure(client: AlpacaClient, duration: float) -> tuple[np.ndarray, fl
     return client.get_image_bytes(0)
 
 
-def run_suite(port: int, live: bool):
+def run_suite(port: int, live: bool, exposure: float, gain: int):
     exe = Path(__file__).resolve().parent.parent / "alpaca" / "bin" / "VirtualCmosAlpaca.exe"
     cmd = [str(exe), "--port", str(port), "--bind", "127.0.0.1"]
     if not live:
@@ -171,11 +171,11 @@ def run_suite(port: int, live: bool):
             ("cameraxsize", "cameraysize", "maxadu", "sensortype", "bayeroffsetx", "bayeroffsety")
         )
         assert (width, height, max_adu, sensor_type, offset_x, offset_y) == (4928, 3264, 16383, 2, 0, 0)
-        client.put("/api/v1/camera/0/gain", {"Gain": 100})
-        image, transfer_ms = take_exposure(client, 3.5)
+        client.put("/api/v1/camera/0/gain", {"Gain": gain})
+        image, transfer_ms = take_exposure(client, exposure)
         assert image.shape == (height, width), image.shape
         assert image.max() <= max_adu
-        pixel_step, bayer_steps = analyze_14bit(f"Main 3.5s ({transfer_ms:.0f}ms)", image, is_bayer=True)
+        pixel_step, bayer_steps = analyze_14bit(f"Main {exposure:g}s ({transfer_ms:.0f}ms)", image, is_bayer=True)
         assert pixel_step == 1 and bayer_steps == [1, 1, 1, 1], (pixel_step, bayer_steps)
 
         # Exercise the new top rows, the opposite edge, and binned bottom-right coordinates.
@@ -217,5 +217,7 @@ if __name__ == "__main__":
     mode.add_argument("--live", action="store_true", help="Run against live USB-connected Nikon D5100")
     mode.add_argument("--mock", action="store_true", help="Run against the synthetic backend (default)")
     ap.add_argument("--port", type=int, default=11111)
+    ap.add_argument("--exp", type=float, default=3.5, help="Full-frame exposure in seconds")
+    ap.add_argument("--gain", type=int, default=100, help="Gain index for image validation")
     args = ap.parse_args()
-    run_suite(args.port, live=args.live)
+    run_suite(args.port, live=args.live, exposure=args.exp, gain=args.gain)

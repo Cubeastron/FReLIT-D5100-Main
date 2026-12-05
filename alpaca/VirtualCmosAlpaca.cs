@@ -1022,11 +1022,7 @@ public static class VirtualCmosAlpaca {
 
     public static int Main(string[] args) {
         string exeDir = Path.GetDirectoryName(typeof(VirtualCmosAlpaca).Assembly.Location);
-        g_payloadPath = Path.Combine(exeDir, "vcmos_d5100_raw14.bin");
-        if (!File.Exists(g_payloadPath)) {
-            string alt = Path.GetFullPath(Path.Combine(exeDir, "..", "..", "firmware", "vcmos_d5100_raw14.bin"));
-            if (File.Exists(alt)) g_payloadPath = alt;
-        }
+        g_payloadPath = Path.Combine(exeDir, "vcmos_d5100_main_raw14.bin");
         for (int i = 0; i < args.Length; i++) {
             if (args[i] == "--port" && i + 1 < args.Length) int.TryParse(args[++i], out g_port);
             else if (args[i] == "--bind" && i + 1 < args.Length) g_bindIp = args[++i];

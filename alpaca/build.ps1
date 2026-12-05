@@ -21,10 +21,10 @@ if (-not (Test-Path $apiDll) -or -not (Test-Path $typesDll)) {
 Copy-Item -Force $apiDll   (Join-Path $binDir "Interop.PortableDeviceApiLib.dll")
 Copy-Item -Force $typesDll (Join-Path $binDir "Interop.PortableDeviceTypesLib.dll")
 
-$payloadSrc = Join-Path $rootDir "firmware\vcmos_d5100_raw14.bin"
-if (Test-Path $payloadSrc) {
-    Copy-Item -Force $payloadSrc (Join-Path $binDir "vcmos_d5100_raw14.bin")
-}
+$payloadBuilder = Join-Path $rootDir "firmware\build_payload.py"
+$payloadPath = Join-Path $binDir "vcmos_d5100_main_raw14.bin"
+& python -B $payloadBuilder --main-only --output $payloadPath
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 $src = Join-Path $alpacaDir "VirtualCmosAlpaca.cs"
 & $csc /nologo /platform:x86 /optimize+ `

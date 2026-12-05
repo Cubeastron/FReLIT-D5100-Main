@@ -112,9 +112,8 @@ The Linux INDI driver uses the upstream two-band layout.
 Requires Python 3 and built-in Windows `.NET 4.0`:
 
 ```powershell
-# 1. Build the runtime RAM payload (Python 3 stdlib only) and single-camera Alpaca bridge
-python firmware\build_payload.py
-powershell -ExecutionPolicy Bypass -File alpaca\build.ps1
+# 1. Build the single-camera Alpaca bridge and its full-frame RAM payload
+.\alpaca\build.ps1
 
 # 2a. Standalone FITS capture CLI (requires numpy: pip install -r requirements.txt)
 python tools\capture_fits.py --auto-server --exp 2.0 --gain 100 --out captures
@@ -123,7 +122,7 @@ python tools\capture_fits.py --auto-server --exp 2.0 --gain 100 --out captures
 .\alpaca\bin\VirtualCmosAlpaca.exe
 ```
 
-The Windows driver crops the `4992 × 3280` RAW buffer from `(8, 8)`. Capture calibration frames at the new `4928 × 3264` dimensions.
+The Windows driver crops the `4992 × 3280` RAW buffer from `(8, 8)`. Its RAM payload places the sleep latch window above that crop, so every output row shares one exposure. Capture calibration frames at the new `4928 × 3264` dimensions.
 
 ### Linux (Native `libusb-1.0` + INDI / QUARCS / Ekos)
 

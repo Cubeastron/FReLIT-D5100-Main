@@ -44,7 +44,7 @@ This document contains **everything** required to maintain the FR80 payload or p
   `57=82, 58=34, 5A=50, 5B=02, 5C=0C, 67=B0, 68=01, 6A=20, 8F=15, 13=32, 14=E8, 15=00, 16=80, 17=0E, 18=44, 19=74, 23=17, 29=14`
 - **3-Zone Rolling Window & Sleep Packets (`reg 0x00..0x0B`, 12 bytes)**:
   - **Zone 2 Main Full-Frame (`4992 × 3280`)**: `04 00 00 00 00 00 01 00 00 00 00 00` (`MODE 0`, full frame, `SHR=1`)
-  - **Zone 0 Dummy Latch (`rows 20..59`)**: `04 01 00 00 00 00 00 00 4A 00 40 00` (`MODE 0` window, `SHR=0`, `WIN_START=74`, `WIN_H=64`)
+  - **Dummy latch (`SHR=0`)**: the dual-zone payload uses `WIN_START=74`, `WIN_H=64`. The Windows full-frame payload uses `WIN_START=64`, `WIN_H=4` to latch sleep outside the output crop, which starts at RAW row 8. `alpaca/build.ps1` builds and selects this payload.
   - **Zone 1 Guide Readout (`rows 98..353`)**: `04 01 00 00 00 00 01 00 A0 00 00 01` (`MODE 0` window, `SHR=1`, `WIN_START=160`, `WIN_H=256`)
   - **Zero-Glow Sleep (`PS06`)**: latch 1 dummy frame (`SHR=0`), then write single byte `reg 0x00 = 0x06` (**no `SSBRK`**). Wake via `reg 0x00 = 0x04` + 6.4 ms settle (`4` RTOS ticks; 1 FR80 tick = 1.6 ms).
 - **Analog Gain (`APGC`, `0x00..0x78`)**: writes 8-byte Nikon ROM LUT entry at `PARAM_BASE + 0x0C48A + (apgc << 3)` to IMX071 `reg 0x2C..0x33` (`0x00` = ISO 100 ≈ 2.93 e⁻/ADU, `0x28` ≈ 3×, `0x60` ≈ 16×, `0x78` ≈ 32× max analog PGA).

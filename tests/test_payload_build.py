@@ -24,6 +24,15 @@ class TestStandalonePayload(unittest.TestCase):
             blob, _, _ = build_payload.build_blob()
             self.assertEqual(bin_path.read_bytes(), blob)
 
+    def test_full_frame_payload_moves_only_the_latch_window(self):
+        dual, total, layout = build_payload.build_blob()
+        full_frame, main_total, main_layout = build_payload.build_blob(main_only=True)
+        self.assertEqual((main_total, main_layout), (total, layout))
+        latch_offset = int(layout["helpers"], 16) - build_payload.BASE + 12
+        self.assertEqual(dual[latch_offset + 8:latch_offset + 12], bytes.fromhex("4a004000"))
+        expected = dual[:latch_offset + 8] + bytes.fromhex("40000400") + dual[latch_offset + 12:]
+        self.assertEqual(full_frame, expected)
+
 
 if __name__ == "__main__":
     unittest.main()
