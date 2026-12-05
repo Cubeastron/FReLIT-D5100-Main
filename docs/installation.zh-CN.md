@@ -73,6 +73,8 @@ sudo install -m 0644 indi/99-frelit-d5100.rules /etc/udev/rules.d/
 sudo udevadm control --reload-rules
 ~~~
 
+如果 Linux 机器访问不了 GitHub，可以在另一台电脑下载并解压[项目 ZIP](https://github.com/Cubeastron/FReLIT-D5100-Main/archive/refs/heads/main.zip)，通过 SSH 或 U 盘把解压后的目录复制过去。进入该目录，执行上面的两条 `sudo` 命令。
+
 重新插拔 USB 数据线。`lsusb -d 04b0:0429` 应列出 Nikon D5100。接着根据 KStars 的安装方式选择下方一条路线。
 
 ## RDK X5 与 KStars Flatpak 本地模式
@@ -114,6 +116,8 @@ cmake -S "$HOME/indi-2.2.1-src" -B "$HOME/indi-2.2.1-src/build" \
 cmake --build "$HOME/indi-2.2.1-src/build" -j2
 cmake --install "$HOME/indi-2.2.1-src/build"
 ~~~
+
+如果 RDK X5 无法从 GitHub 克隆 INDI，可以在另一台电脑下载 [INDI v2.2.1 源码包](https://github.com/indilib/indi/archive/refs/tags/v2.2.1.tar.gz)，解压并把源码目录复制到板上的 `$HOME/indi-2.2.1-src`。按上面的命令设置 `indi_prefix`，再从 `cmake` 命令继续。
 
 ### 3. 构建驱动并加入 Flatpak 的驱动列表
 

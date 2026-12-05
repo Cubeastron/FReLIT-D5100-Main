@@ -73,6 +73,8 @@ sudo install -m 0644 indi/99-frelit-d5100.rules /etc/udev/rules.d/
 sudo udevadm control --reload-rules
 ~~~
 
+If Linux cannot reach GitHub, download and extract the [project ZIP](https://github.com/Cubeastron/FReLIT-D5100-Main/archive/refs/heads/main.zip) on another computer. Copy the extracted folder to the Linux machine over SSH or with a USB drive. Enter that folder and run the two `sudo` commands above.
+
 After reconnecting, `lsusb -d 04b0:0429` should list the Nikon D5100. Continue with the instructions for your KStars installation.
 
 ## RDK X5 with KStars Flatpak
@@ -114,6 +116,8 @@ cmake -S "$HOME/indi-2.2.1-src" -B "$HOME/indi-2.2.1-src/build" \
 cmake --build "$HOME/indi-2.2.1-src/build" -j2
 cmake --install "$HOME/indi-2.2.1-src/build"
 ~~~
+
+If RDK X5 cannot clone from GitHub, download the [INDI v2.2.1 source archive](https://github.com/indilib/indi/archive/refs/tags/v2.2.1.tar.gz) on another computer. Copy the extracted source to `$HOME/indi-2.2.1-src` on RDK X5. Set `indi_prefix` as shown above and continue with the `cmake` commands.
 
 ### 3. Build and register the camera
 
