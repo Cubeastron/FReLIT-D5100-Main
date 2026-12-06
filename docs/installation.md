@@ -14,26 +14,28 @@ The Windows bridge was verified with N.I.N.A. and the FITS CLI. The RDK X5 was v
 
 ## Windows and N.I.N.A.
 
-1. Install [Git for Windows](https://git-scm.com/install/windows), [Python 3](https://www.python.org/downloads/windows/), and [N.I.N.A.](https://nighttime-imaging.eu/download/). Open a fresh PowerShell window and check that `git --version` and `python --version` work.
-2. From the directory where you want to clone the project, run:
+### Download the Windows package
 
-~~~powershell
-git clone https://github.com/Cubeastron/FReLIT-D5100-Main.git
-cd FReLIT-D5100-Main
-powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\alpaca\build.ps1
-~~~
+1. Download [FReLIT-D5100-Main-Windows.zip](https://github.com/Cubeastron/FReLIT-D5100-Main/releases/latest/download/FReLIT-D5100-Main-Windows.zip) and choose **Extract All**. Keep the executable, two WPD DLLs and RAM payload in the same folder.
+2. Install [N.I.N.A.](https://nighttime-imaging.eu/download/) if you do not already have it. The prebuilt FReLIT package runs on Windows 10/11 x64 without Git, Python, or a build step.
 
-The script uses the Windows .NET Framework C# compiler and builds the camera RAM payload. `alpaca\bin` contains `VirtualCmosAlpaca.exe`, both WPD DLLs, and `vcmos_d5100_main_raw14.bin`. Keep these files together if you move the executable.
+### Connect and capture
+
+1. Set the D5100 to **M**, power it on, and connect the USB data cable.
+2. Double-click `VirtualCmosAlpaca.exe` in the extracted folder and keep its console open.
+3. In **N.I.N.A. → Equipment → Camera**, refresh the list and connect to **`VirtualCMOS D5100 Main (14-bit)`**. N.I.N.A. may append `@ 127.0.0.1 #0`.
+4. In the imaging panel, choose `1×1` binning, turn off subsampling and take a preview. For a bright indoor test, start at `0.1 s` and gain `0`. Dim the light or stop down the lens if the image saturates.
+5. Disconnect the camera in N.I.N.A., then press `Ctrl+C` in the bridge console.
 
 ### Test with a simulated camera
 
-Start the bridge in a PowerShell window:
+Open PowerShell in the extracted folder and run:
 
 ~~~powershell
-.\alpaca\bin\VirtualCmosAlpaca.exe --mock
+.\VirtualCmosAlpaca.exe --mock
 ~~~
 
-In a second window, check its published devices:
+In a second window, check the published devices:
 
 ~~~powershell
 (Invoke-RestMethod 'http://127.0.0.1:11111/management/v1/configureddevices').Value
@@ -41,19 +43,26 @@ In a second window, check its published devices:
 
 Expect one device named `VirtualCMOS D5100 Main (14-bit)` with `DeviceNumber = 0`. Stop the simulated bridge with `Ctrl+C`.
 
-### Connect and capture
+### Build from source or capture FITS from the command line
 
-1. Connect the D5100 and start `.\alpaca\bin\VirtualCmosAlpaca.exe` from the repository. Keep its terminal open.
-2. In **N.I.N.A. → Equipment → Camera**, refresh the list and connect to **`VirtualCMOS D5100 Main (14-bit) @ 127.0.0.1 #0`**. The network suffix can vary by N.I.N.A. version.
-3. In the imaging panel, choose `1×1` binning, turn off subsampling, and take an exposure. For a bright indoor test, start at `0.1 s` and gain `0`. Dim the light or stop down the lens if the image saturates.
-4. Disconnect the camera in N.I.N.A., then press `Ctrl+C` in the bridge terminal.
+Install [Git for Windows](https://git-scm.com/install/windows) and [Python 3](https://www.python.org/downloads/windows/) for these options. Open PowerShell in the directory where you want the source checkout and run:
 
-To save a FITS directly, first close a manually started bridge, then run:
+~~~powershell
+git clone https://github.com/Cubeastron/FReLIT-D5100-Main.git
+cd FReLIT-D5100-Main
+powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\alpaca\build.ps1
+~~~
+
+The executable and its dependencies are in `alpaca\bin`. To build the portable ZIP from source, run `powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\alpaca\package.ps1`.
+
+For FITS capture through a bridge already running on the default port, run the following from the source checkout. Use one capture client at a time.
 
 ~~~powershell
 python -m pip install -r requirements.txt
-python .\tools\capture_fits.py --auto-server --exp 0.1 --gain 0 --out captures
+python .\tools\capture_fits.py --exp 0.1 --gain 0 --out captures
 ~~~
+
+To let the FITS tool start and stop the locally built executable, close the manually started bridge first and add `--auto-server`.
 
 ## Common Linux setup
 
@@ -210,8 +219,8 @@ Install the Nikon D5100 full-frame camera driver from
 https://github.com/Cubeastron/FReLIT-D5100-Main on this machine.
 My platform is [Windows + N.I.N.A. / RDK X5 ARM64 + KStars Flatpak / native Linux + KStars].
 Read docs/installation.md on the main branch first. Check installed tools, the
-D5100 USB state, and existing capture sessions. Follow the matching section and
-use the repository's existing source and build scripts.
+D5100 USB state, and existing capture sessions. On Windows, use the prebuilt ZIP.
+On Linux, follow the matching section and build the driver from this repository.
 On RDK X5, register FReLIT D5100 Full Frame in the local Ekos driver list.
 Create a separate profile with Auto Connect enabled and preserve existing profiles.
 Verify that discovery or a mock run exposes a single camera. When USB is free,

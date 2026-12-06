@@ -12,7 +12,11 @@
 
 使用原厂 Nikon D5100，已验证的固件指纹为 `v1.01b`。将模式拨盘设为 **M** 档，用 USB 数据线连接。同一时间只让一套拍摄软件使用相机。
 
-## 编译并试运行
+## Windows 快速开始
+
+[下载 Windows 免安装 ZIP](https://github.com/Cubeastron/FReLIT-D5100-Main/releases/latest/download/FReLIT-D5100-Main-Windows.zip)，全部解压后双击 `VirtualCmosAlpaca.exe`。在 N.I.N.A. 刷新相机列表并选择 `VirtualCMOS D5100 Main (14-bit)`。[详细连接步骤](docs/installation.zh-CN.md#windows-与-nina)
+
+## 从源码编译
 
 克隆本仓库并进入工程目录。
 

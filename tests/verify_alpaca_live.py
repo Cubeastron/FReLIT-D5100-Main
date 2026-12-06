@@ -123,9 +123,10 @@ def take_exposure(client: AlpacaClient, duration: float) -> tuple[np.ndarray, fl
     return client.get_image_bytes(0)
 
 
-def run_suite(port: int, live: bool, exposure: float, gain: int):
-    exe = Path(__file__).resolve().parent.parent / "alpaca" / "bin" / "VirtualCmosAlpaca.exe"
-    cmd = [str(exe), "--port", str(port), "--bind", "127.0.0.1"]
+def run_suite(port: int, live: bool, exposure: float, gain: int, exe: Path | None = None):
+    if exe is None:
+        exe = Path(__file__).resolve().parent.parent / "alpaca" / "bin" / "VirtualCmosAlpaca.exe"
+    cmd = [str(exe.resolve()), "--port", str(port), "--bind", "127.0.0.1"]
     if not live:
         cmd.append("--mock")
 
@@ -216,8 +217,9 @@ if __name__ == "__main__":
     mode = ap.add_mutually_exclusive_group()
     mode.add_argument("--live", action="store_true", help="Run against live USB-connected Nikon D5100")
     mode.add_argument("--mock", action="store_true", help="Run against the synthetic backend (default)")
+    ap.add_argument("--exe", type=Path, help="Path to a built or extracted VirtualCmosAlpaca.exe")
     ap.add_argument("--port", type=int, default=11111)
     ap.add_argument("--exp", type=float, default=3.5, help="Full-frame exposure in seconds")
     ap.add_argument("--gain", type=int, default=100, help="Gain index for image validation")
     args = ap.parse_args()
-    run_suite(args.port, live=args.live, exposure=args.exp, gain=args.gain)
+    run_suite(args.port, live=args.live, exposure=args.exp, gain=args.gain, exe=args.exe)

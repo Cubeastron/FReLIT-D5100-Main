@@ -14,23 +14,25 @@ Windows 已用 N.I.N.A. 和 FITS 命令行实拍验证。RDK X5 已用 Ubuntu 22
 
 ## Windows 与 N.I.N.A.
 
-1. 安装 [Git for Windows](https://git-scm.com/install/windows)、[Python 3](https://www.python.org/downloads/windows/) 和 [N.I.N.A.](https://nighttime-imaging.eu/download/)。重新打开 PowerShell 后，确认 `git --version` 和 `python --version` 都能运行。
-2. 在你希望放置工程的目录执行以下命令。脚本使用 Windows 的 .NET Framework C# 编译器，同时生成相机端 RAM 载荷。
+### 下载免安装包
+
+1. 下载 [FReLIT-D5100-Main-Windows.zip](https://github.com/Cubeastron/FReLIT-D5100-Main/releases/latest/download/FReLIT-D5100-Main-Windows.zip)，右键选择 **全部解压缩**。将程序、两个 WPD DLL 和 RAM 载荷放在同一个目录。
+2. 如果电脑上还没有 N.I.N.A.，先[下载安装 N.I.N.A.](https://nighttime-imaging.eu/download/)。FReLIT 预编译包适用于 Windows 10/11 x64，免装 Git、Python，解压即可运行。
+
+### 连接相机并拍摄
+
+1. 将 D5100 拨到 **M 档**，开机后接上 USB 数据线。
+2. 在解压后的目录双击 `VirtualCmosAlpaca.exe`，保留打开的控制台窗口。
+3. 在 **N.I.N.A. → 设备 → 相机** 刷新列表，选择 **`VirtualCMOS D5100 Main (14-bit)`** 并连接。设备名后可能显示 `@ 127.0.0.1 #0`。
+4. 在 **主控台** 选择 `1×1` 合并，关闭子采样，设置曝光后点拍摄。室内亮场可从 `0.1 s`、增益 `0` 开始。达到饱和时调暗光源或收小光圈。
+5. 拍完先在 N.I.N.A. 断开相机，再回控制台按 `Ctrl+C`。
+
+### 用模拟模式试运行
+
+在解压后的目录打开 PowerShell，运行：
 
 ~~~powershell
-git clone https://github.com/Cubeastron/FReLIT-D5100-Main.git
-cd FReLIT-D5100-Main
-powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\alpaca\build.ps1
-~~~
-
-编译产物在 `alpaca\bin`，其中有 `VirtualCmosAlpaca.exe`、两个 WPD DLL 和 `vcmos_d5100_main_raw14.bin`。移动程序时，把这些文件放在同一目录。
-
-### 先用模拟模式试运行
-
-在一个 PowerShell 窗口启动服务：
-
-~~~powershell
-.\alpaca\bin\VirtualCmosAlpaca.exe --mock
+.\VirtualCmosAlpaca.exe --mock
 ~~~
 
 在另一个窗口查看设备：
@@ -41,19 +43,26 @@ powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\alpaca\build.ps1
 
 应只看到 `DeviceNumber = 0`，名称为 `VirtualCMOS D5100 Main (14-bit)`。按 `Ctrl+C` 结束模拟服务。
 
-### 连接相机并拍摄
+### 从源码编译或用命令行拍 FITS
 
-1. 将 D5100 开机并接上 USB。在工程目录运行 `.\alpaca\bin\VirtualCmosAlpaca.exe`，保留终端窗口。
-2. 在 **N.I.N.A. → 设备 → 相机** 刷新相机列表，选择 **`VirtualCMOS D5100 Main (14-bit) @ 127.0.0.1 #0`**，点连接。相机名称后面的地址显示可能随 N.I.N.A. 版本变化。
-3. 在 **主控台** 选择 `1×1` 合并，关闭子采样，设置曝光后点拍摄。室内亮场可从 `0.1 s`、增益 `0` 开始。达到饱和时调暗光源或收小光圈。
-4. 拍完先在 N.I.N.A. 断开相机，再回服务窗口按 `Ctrl+C`。
+这些操作需要 [Git for Windows](https://git-scm.com/install/windows) 和 [Python 3](https://www.python.org/downloads/windows/)。在你希望放置源码的目录打开 PowerShell，运行：
 
-如果只需要拍一张 FITS，可以在关闭上面手动启动的服务后运行：
+~~~powershell
+git clone https://github.com/Cubeastron/FReLIT-D5100-Main.git
+cd FReLIT-D5100-Main
+powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\alpaca\build.ps1
+~~~
+
+程序和依赖在 `alpaca\bin`。如果需要自己生成免安装 ZIP，运行 `powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\alpaca\package.ps1`。
+
+如果已经启动了默认端口上的 Alpaca 服务，可以在源码目录用以下命令直接拍 FITS。同一时间只用一个客户端拍摄。
 
 ~~~powershell
 python -m pip install -r requirements.txt
-python .\tools\capture_fits.py --auto-server --exp 0.1 --gain 0 --out captures
+python .\tools\capture_fits.py --exp 0.1 --gain 0 --out captures
 ~~~
+
+如果希望 FITS 工具自动启动和关闭源码编译出来的程序，先结束手动启动的服务，再给工具加 `--auto-server` 参数。
 
 ## Linux 共用步骤
 
@@ -211,7 +220,7 @@ FRELIT_MOCK=1 indiserver -v -p 7625 -u /tmp/frelit-d5100-mock \
 请从 https://github.com/Cubeastron/FReLIT-D5100-Main 安装 Nikon D5100 单主摄。
 我的环境是【Windows + N.I.N.A. / RDK X5 ARM64 + KStars Flatpak / 原生 Linux + KStars】。
 先读取该仓库 main 分支的 docs/installation.zh-CN.md，检查系统、当前安装、
-D5100 USB 状态及是否有现有拍摄会话。按对应章节使用现有源码和构建脚本安装。
+D5100 USB 状态及是否有现有拍摄会话。Windows 优先用预编译 ZIP，Linux 按对应章节编译安装。
 RDK X5 必须使用 Ekos 本地模式，把 FReLIT D5100 Full Frame 加入 CCDs → Others，
 新建独立配置并启用自动连接，保留其它设备及现有配置。
 先验证模拟或设备发现，只应出现一台相机。USB 空闲时再用真机验证一张

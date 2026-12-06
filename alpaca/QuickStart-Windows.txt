@@ -1,0 +1,18 @@
+FReLIT D5100 Main for Windows 10/11 x64
+
+1. Extract the entire ZIP into a folder. Keep all the files together.
+2. Set your Nikon D5100 to M, power it on, and connect the USB data cable.
+3. Double-click VirtualCmosAlpaca.exe and keep its console window open.
+4. In N.I.N.A., open Equipment > Camera and refresh the list.
+   Select VirtualCMOS D5100 Main (14-bit) and connect.
+5. Use 1x1 binning and leave sub-sampling off for a 4928 x 3264 preview.
+6. Disconnect in N.I.N.A. before pressing Ctrl+C in the server console.
+
+Install N.I.N.A. if needed:
+https://nighttime-imaging.eu/download/
+
+English: https://github.com/Cubeastron/FReLIT-D5100-Main/blob/main/docs/installation.md#windows-and-nina
+Chinese: https://github.com/Cubeastron/FReLIT-D5100-Main/blob/main/docs/installation.zh-CN.md
+
+See LICENSE for PolyForm Noncommercial 1.0.0 terms.
+Required Notice: Copyright (c) 2026 Narrowcat (https://github.com/Narrowcat/FReLIT-CMOS)

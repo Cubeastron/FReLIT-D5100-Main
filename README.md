@@ -12,7 +12,11 @@ Use a Nikon D5100 as one astronomy camera on Windows or Linux. The main camera u
 
 Use a stock Nikon D5100 with the verified firmware fingerprint `v1.01b`, set the mode dial to **M**, and connect it with a USB data cable. Let one capture application use the camera at a time.
 
-## Build and try it
+## Windows quick start
+
+[Download the portable Windows ZIP](https://github.com/Cubeastron/FReLIT-D5100-Main/releases/latest/download/FReLIT-D5100-Main-Windows.zip), extract it and double-click `VirtualCmosAlpaca.exe`. Refresh the camera list in N.I.N.A. and select `VirtualCMOS D5100 Main (14-bit)`. [Detailed Windows setup](docs/installation.md#windows-and-nina)
+
+## Build from source
 
 Clone this repository and enter its directory.
 
