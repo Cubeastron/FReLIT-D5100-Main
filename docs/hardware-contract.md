@@ -61,6 +61,22 @@ python tests/verify_alpaca_live.py --mock --exp 0.5 --abort-duration 300 --abort
 python tests/verify_alpaca_live.py --live --exp 1 --gain 0 --abort-duration 300 --abort-after 5.5
 ~~~
 
+### RDK X5 and Ekos in 1.3
+
+On RDK X5 (ARM64, host INDI 2.2.1, KStars 3.8.5 Flatpak), the local Ekos profile automatically connected to one USB D5100 at startup and after restarting the INDI service. The live driver reported version `1.3`. Ekos Capture ran the following jobs in order at 1×1 binning.
+
+| Requested exposure | Result in Ekos | FITS `EXPTIME` (s) |
+| --- | --- | --- |
+| 1 s | Saved | 1.000007 |
+| 30 s | Cancelled after about 2 s, no file | — |
+| 0.00025 s | Saved after the first cancellation | 0.000261 |
+| 30 s | Cancelled after about 2 s, no file | — |
+| 5 s | Saved after the second cancellation | 5.000006 |
+
+All three files contained 4928 × 3264 pixels with `BITPIX=16` and `BAYERPAT=RGGB`. The 29 µs line interval rounds the 250 µs request to nine lines. Ekos logged the request as `0.000` s at three decimal places. Read the programmed estimate from the FITS header.
+
+On the second cancellation, the host observed the Ekos queue change to `Aborted` about 0.10 s after sending the abort request. INDI still reported `CCD_EXPOSURE` as `Busy` at that point. It reached `Idle` with zero seconds remaining after about 0.66 s. These are host polling times for one run. Wait for the camera to return to idle before starting another exposure.
+
 ### Earlier 1.2 reference measurements without the hold
 
 A gain-0 sweep across the first wrap gave 481 and 488 green ADU for (SVR, SHR) pairs (0, 1) and (1, 3400). In a separate dimmer sweep, the following medians came from red samples in a central 512 × 128 crop. The other channels approached saturation at 30 s. Illumination drift, clipping and sensor response limit the accuracy.

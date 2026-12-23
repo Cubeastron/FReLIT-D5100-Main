@@ -90,6 +90,18 @@ sudo udevadm control --reload-rules
 
 这一节把驱动加入 **Ekos → 本地 → CCDs → Others**。Ekos 负责启动 Flatpak 自带的 INDI 服务。
 
+**从旧版单主摄升级到 v1.3.0**。如果已安装 Flatpak 启动器和 INDI 开发文件，且宿主库没有变化，先断开相机并停止 Ekos。打开终端，进入用于存放新源码的目录。若 INDI 安装在自定义目录，先将 `indi_prefix` 设为原来的安装前缀，默认使用 `/usr`。
+
+~~~bash
+git clone --depth 1 --branch v1.3.0 https://github.com/Cubeastron/FReLIT-D5100-Main.git FReLIT-D5100-Main-1.3.0 &&
+cd FReLIT-D5100-Main-1.3.0 &&
+make -C indi main INDI_PREFIX="${indi_prefix:-/usr}" && sh indi/install-rdk-x5-main.sh
+~~~
+
+启动原来的 `D5100 Full Frame` 配置，在 **INDI 控制面板 → 一般信息 → 驱动信息** 中确认版本为 `1.3`。「接口」仍显示 `2`，表示相机类型。要验证取消功能，可启动 30 秒曝光，约 2 秒后取消，等相机空闲再拍一张 5 秒曝光。[Ekos 测试记录](hardware-contract.md#rdk-x5-and-ekos-in-13)
+
+首次安装请按下方第 1 至 4 步操作。如果宿主库有变化，请按第 3 步重新复制动态库。
+
 ### 1. 安装 KStars Flatpak 和编译依赖
 
 从工程目录运行：

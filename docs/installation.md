@@ -90,6 +90,18 @@ After reconnecting, `lsusb -d 04b0:0429` should list the Nikon D5100. Continue w
 
 This registers the camera under **Ekos → Local → CCDs → Others**. Ekos starts the INDI server included in the Flatpak.
 
+**Upgrading an existing single-camera installation to v1.3.0**. If the Flatpak launcher, host libraries and INDI development files are already in place and unchanged, disconnect the camera and stop Ekos. Open a terminal in a writable parent folder. For a custom INDI installation, set `indi_prefix` to the original installation prefix first. The default is `/usr`.
+
+~~~bash
+git clone --depth 1 --branch v1.3.0 https://github.com/Cubeastron/FReLIT-D5100-Main.git FReLIT-D5100-Main-1.3.0 &&
+cd FReLIT-D5100-Main-1.3.0 &&
+make -C indi main INDI_PREFIX="${indi_prefix:-/usr}" && sh indi/install-rdk-x5-main.sh
+~~~
+
+Start the existing `D5100 Full Frame` profile. Open the INDI control panel and check that **Driver Info → Version** reads `1.3`. The interface code stays `2`. To test cancellation, start a 30 s exposure, abort after 2 s, wait for the camera to become idle and take a 5 s exposure. [Ekos test results](hardware-contract.md#rdk-x5-and-ekos-in-13)
+
+For a fresh installation, follow steps 1–4 below. If host libraries changed, refresh the Flatpak copies in step 3.
+
 ### 1. Install KStars Flatpak and build dependencies
 
 From the repository directory:

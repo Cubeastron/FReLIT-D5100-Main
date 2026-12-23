@@ -22,7 +22,9 @@ Between captures the sensor returns to PS06 standby to reduce active readout tim
 
 Windows USB tests on one D5100 returned to idle in **0.48–0.79 s** after aborting 30 s exposures. A short capture or USB transfer in progress still needs to finish. Leave power and USB connected until cleanup completes.
 
-The minimum setting is about 232 µs. A 0.00025 s request selects about 261 µs. The estimated line interval is 29 µs and the extension uses a millisecond timer. Times lack external calibration. Full-frame captures reached 60 s. A 300 s request was cancelled after 5.5 s and returned to idle in 0.477 s. The software limit remains 3600 s. Linux 1.3 passed simulated INDI tests in WSL. RDK X5 hardware testing is pending. See the [measurements and limitations](docs/hardware-contract.md).
+The minimum setting is about 232 µs. A 0.00025 s request selects about 261 µs. The estimated line interval is 29 µs and the extension uses a millisecond timer. Times lack external calibration. Full-frame captures reached 60 s. A 300 s request was cancelled after 5.5 s and returned to idle in 0.477 s. The software limit remains 3600 s.
+
+On **RDK X5 with KStars 3.8.5 Flatpak**, Ekos automatically connected to one D5100 on startup and reconnected after a restart. It saved full-frame FITS files at requested exposures of 1 s, 0.00025 s and 5 s. Both 30 s exposures were cancelled about 2 s in. In the timed run the driver returned to idle about **0.66 s** after cancellation. [Setup and upgrade](docs/installation.md#rdk-x5-with-kstars-flatpak) · [Test results](docs/hardware-contract.md#rdk-x5-and-ekos-in-13)
 
 ## Windows quick start
 
