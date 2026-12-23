@@ -6,7 +6,14 @@ FReLIT D5100 Main for Windows 10/11 x64
 4. In N.I.N.A., open Equipment > Camera and refresh the list.
    Select VirtualCMOS D5100 Main (14-bit) and connect.
 5. Use 1x1 binning and leave sub-sampling off for a 4928 x 3264 preview.
+   Version 1.3.0 uses one electronic rolling exposure and PS06 standby.
+   Try 0.001 s. A 0.000250 s request selects about 0.000261 s.
+   The minimum is about 0.000232 s. Times are estimates. Tests reached 60 s.
+   From 0.4 s, the sensor uses SHR/SVR plus an interruptible timed hold.
+   Abort discards the frame and releases the hold. Wait for Idle to restart.
+   Short captures and transfers already underway finish before returning Idle.
 6. Disconnect in N.I.N.A. before pressing Ctrl+C in the server console.
+   Leave the camera powered and connected until the server reports standby.
 
 Install N.I.N.A. if needed:
 https://nighttime-imaging.eu/download/

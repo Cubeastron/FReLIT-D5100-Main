@@ -10,6 +10,7 @@ import math
 import socket
 import struct
 import subprocess
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -123,19 +124,26 @@ def take_exposure(client: AlpacaClient, duration: float) -> tuple[np.ndarray, fl
     return client.get_image_bytes(0)
 
 
-def run_suite(port: int, live: bool, exposure: float, gain: int, exe: Path | None = None):
+def run_suite(port: int, live: bool, exposure: float, gain: int, exe: Path | None = None,
+              abort_duration: float = 30, abort_after: float = 1.1):
+    if not (0 < abort_after < abort_duration <= 3600):
+        raise ValueError("Require 0 < abort-after < abort-duration <= 3600 seconds")
     if exe is None:
         exe = Path(__file__).resolve().parent.parent / "alpaca" / "bin" / "VirtualCmosAlpaca.exe"
     cmd = [str(exe.resolve()), "--port", str(port), "--bind", "127.0.0.1"]
     if not live:
         cmd.append("--mock")
 
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    # A full sweep can fill a pipe while the host is still servicing the shutter.
+    log = tempfile.TemporaryFile(mode="w+t", errors="replace")
+    proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)
     base_url = f"http://127.0.0.1:{port}"
     client = AlpacaClient(base_url)
     connected = False
     try:
         for _ in range(40):
+            if proc.poll() is not None:
+                raise RuntimeError(f"Server exited at startup. Check TCP port {port} and the payload.")
             try:
                 if client.get("/management/apiversions") == [1]:
                     break
@@ -172,6 +180,8 @@ def run_suite(port: int, live: bool, exposure: float, gain: int, exe: Path | Non
             ("cameraxsize", "cameraysize", "maxadu", "sensortype", "bayeroffsetx", "bayeroffsety")
         )
         assert (width, height, max_adu, sensor_type, offset_x, offset_y) == (4928, 3264, 16383, 2, 0, 0)
+        assert client.get("/api/v1/camera/0/exposuremin") == 0.000232
+        assert client.get("/api/v1/camera/0/exposureresolution") == 0.000029
         client.put("/api/v1/camera/0/gain", {"Gain": gain})
         image, transfer_ms = take_exposure(client, exposure)
         assert image.shape == (height, width), image.shape
@@ -179,6 +189,7 @@ def run_suite(port: int, live: bool, exposure: float, gain: int, exe: Path | Non
         pixel_step, bayer_steps = analyze_14bit(f"Main {exposure:g}s ({transfer_ms:.0f}ms)", image, is_bayer=True)
         assert pixel_step == 1 and bayer_steps == [1, 1, 1, 1], (pixel_step, bayer_steps)
 
+        client.put("/api/v1/camera/0/gain", {"Gain": 0})
         # Exercise the new top rows, the opposite edge, and binned bottom-right coordinates.
         for binning, start_x, start_y, size in (
             (1, 0, 0, 256),
@@ -192,7 +203,37 @@ def run_suite(port: int, live: bool, exposure: float, gain: int, exe: Path | Non
             assert roi.shape == (size, size) and roi.max() <= max_adu, roi.shape
             print(f"[PASS] {binning}x{binning} ROI ({start_x}, {start_y}) -> {size}x{size}")
 
-        client.put("/api/v1/camera/0/connected", {"Connected": "false"})
+        # Check both sides of the old cutoff, a wrap and multi-period exposures.
+        for requested, expected in ((0.000232, 0.000232), (0.00025, 0.000261),
+                                    (0.001, 0.000986), (0.09999, 0.099992),
+                                    (0.1, 0.099992), (0.10005, 0.100021),
+                                    (0.101, 0.101007), (0.15, 0.149988),
+                                    (0.2, 0.200013), (0.39999, 0.399997),
+                                    (0.4, 0.399997), (0.5, 0.499989),
+                                    (1.0, 1.000007), (0.00025, 0.000261)):
+            client.put("/api/v1/camera/0/gain", {"Gain": gain if requested <= 0.001 else 0})
+            roi, _ = take_exposure(client, requested)
+            assert roi.shape == (128, 128) and roi.max() <= max_adu
+            reported = client.get("/api/v1/camera/0/lastexposureduration")
+            assert math.isclose(reported, expected, abs_tol=1e-9), (requested, reported)
+            print(f"[PASS] {requested:.6f}s -> {reported:.6f}s, ROI median={np.median(roi)}")
+
+        camera = "/api/v1/camera/0/"
+        assert client.get(camera + "canstopexposure") is False
+        client.put(camera + "startexposure", {"Duration": str(abort_duration), "Light": "true"})
+        time.sleep(abort_after)
+        assert client.get(camera + "camerastate") == 2
+        before_abort = time.monotonic()
+        client.put(camera + "abortexposure")
+        assert client.get(camera + "camerastate") == 0
+        assert not client.get(camera + "imageready")
+        latency = time.monotonic() - before_abort
+        roi, _ = take_exposure(client, 0.1)
+        assert roi.shape == (128, 128)
+        assert math.isclose(client.get(camera + "lastexposureduration"), 0.099992)
+        assert latency < 1.0, f"Abort took {latency:.3f}s"
+        print(f"[PASS] {abort_duration:g}s exposure aborted in {latency:.3f}s, next 0.1s completed")
+        client.put(camera + "connected", {"Connected": "false"})
         connected = False
         assert client.get("/api/v1/camera/0/connected") is False
         print("[PASS] Main disconnected")
@@ -203,7 +244,10 @@ def run_suite(port: int, live: bool, exposure: float, gain: int, exe: Path | Non
             except (OSError, RuntimeError):
                 pass
         proc.terminate()
-        logs, _ = proc.communicate(timeout=10)
+        proc.wait(timeout=10)
+        log.seek(0)
+        logs = log.read()
+        log.close()
         print("\n--- VirtualCmosAlpaca Server Log ---")
         print(logs)
     if live:
@@ -221,5 +265,8 @@ if __name__ == "__main__":
     ap.add_argument("--port", type=int, default=11111)
     ap.add_argument("--exp", type=float, default=3.5, help="Full-frame exposure in seconds")
     ap.add_argument("--gain", type=int, default=100, help="Gain index for image validation")
+    ap.add_argument("--abort-duration", type=float, default=30, help="Length of exposure to cancel (s)")
+    ap.add_argument("--abort-after", type=float, default=1.1, help="Delay before sending AbortExposure (s)")
     args = ap.parse_args()
-    run_suite(args.port, live=args.live, exposure=args.exp, gain=args.gain, exe=args.exe)
+    run_suite(args.port, live=args.live, exposure=args.exp, gain=args.gain, exe=args.exe,
+              abort_duration=args.abort_duration, abort_after=args.abort_after)

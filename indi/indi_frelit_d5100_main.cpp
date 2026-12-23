@@ -23,8 +23,6 @@
 
 namespace {
 
-constexpr double MIN_EXPOSURE = 0.1;
-constexpr double MAX_EXPOSURE = 3600.0;
 constexpr int64_t HEARTBEAT_MS = 60000;
 constexpr int POLL_MS = 250;
 
@@ -45,7 +43,7 @@ bool MockEnabled() {
 class FReLITCamera : public INDI::CCD {
 public:
     FReLITCamera() {
-        setVersion(1, 0);
+        setVersion(1, 3);
         setDeviceName(getDefaultName());
         std::signal(SIGTERM, HandleSignal);
         std::signal(SIGINT, HandleSignal);
@@ -75,10 +73,18 @@ public:
     }
 
     bool updateProperties() override {
+        // The base class publishes CCD_EXPOSURE during updateProperties.
+        if (isConnected())
+            PrimaryCCD.setMinMaxStep("CCD_EXPOSURE", "CCD_EXPOSURE_VALUE",
+                                     frelit::MIN_EXPOSURE, frelit::MAX_EXPOSURE, frelit::LINE_US / 1e6, false);
         INDI::CCD::updateProperties();
         if (isConnected()) {
             SetCCDParams(frelit::MAIN_WIDTH, frelit::MAIN_HEIGHT, 16, 4.78f, 4.78f);
-            PrimaryCCD.setMinMaxStep("CCD_EXPOSURE", "CCD_EXPOSURE_VALUE", MIN_EXPOSURE, MAX_EXPOSURE, 0.01, false);
+            auto exposure = getNumber("CCD_EXPOSURE");
+            if (exposure.isValid() && exposure.size() > 0) {
+                exposure[0].setFormat("%.6f");
+                exposure.define();
+            }
             PrimaryCCD.setMinMaxStep("CCD_BINNING", "HOR_BIN", 1, frelit::MAIN_MAX_BIN, 1, false);
             PrimaryCCD.setMinMaxStep("CCD_BINNING", "VER_BIN", 1, frelit::MAIN_MAX_BIN, 1, false);
 #if INDI_VERSION_MAJOR > 2 || (INDI_VERSION_MAJOR == 2 && INDI_VERSION_MINOR >= 1)
@@ -199,27 +205,27 @@ public:
 
     bool StartExposure(float duration) override {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (connection_ != Connection::Open || InExposure || !std::isfinite(duration))
+        const auto timing = frelit::ShutterFor(duration);
+        if (connection_ != Connection::Open || InExposure || sensor_busy_ || !timing.packet)
             return false;
 
-        const double seconds = std::clamp<double>(duration, MIN_EXPOSURE, MAX_EXPOSURE);
         const int bin = std::max(1, PrimaryCCD.getBinX());
-        request_ = Exposure {++sequence_, seconds, PrimaryCCD.getSubX(), PrimaryCCD.getSubY(),
+        request_ = Exposure {++sequence_, timing, frelit::GainToApgc(gain_), PrimaryCCD.getSubX(), PrimaryCCD.getSubY(),
                              PrimaryCCD.getSubW() / bin, PrimaryCCD.getSubH() / bin, bin};
-        PrimaryCCD.setExposureDuration(seconds);
+        PrimaryCCD.setExposureDuration(timing.seconds);
         InExposure = true;
         changed_.notify_all();
         return true;
     }
 
     bool AbortExposure() override {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::unique_lock<std::mutex> lock(mutex_);
         request_.reset();
         completed_.reset();
         deadline_ms_ = 0;
         InExposure = false;
         changed_.notify_all();
-        return true;
+        return changed_.wait_for(lock, std::chrono::seconds(5), [this] { return !sensor_busy_; });
     }
 
     void TimerHit() override {
@@ -261,7 +267,8 @@ private:
 
     struct Exposure {
         uint64_t id;
-        double seconds;
+        frelit::ShutterTiming timing;
+        uint32_t apgc;
         int x;
         int y;
         int width;
@@ -300,6 +307,7 @@ private:
     std::mutex mutex_;
     std::condition_variable changed_;
     bool stopping_ = false;
+    bool sensor_busy_ = false;
     Connection connection_ = Connection::Closed;
     std::string open_error_;
     int gain_ = 100;
@@ -341,33 +349,45 @@ void FReLITCamera::HardwareLoop() {
         }
 
         const int64_t now = frelit::NowMs();
-        if (request_ && now >= deadline_ms_) {
+        if (request_) {
             const auto exposure = *request_;
-            const bool starting = deadline_ms_ == 0;
-            const uint32_t apgc = frelit::GainToApgc(gain_);
-            lock.unlock();
-
+            const auto ms = std::llround(exposure.timing.seconds * 1000.0);
+            deadline_ms_ = now + ms;
+            sensor_busy_ = true;
+            auto cancelled = [&] {
+                return stopping_ || terminate_requested.load(std::memory_order_relaxed) ||
+                       connection_ != Connection::Open || !request_ || request_->id != exposure.id;
+            };
             Readout readout;
-            bool ok = hardware_.ExecMbox(starting ? 6 : 3, 1, apgc);
-            if (ok && !starting) {
-                ok = hardware_.ReadMainFrame(exposure.x, exposure.y, exposure.width, exposure.height,
-                                             exposure.bin, exposure.seconds, readout.pixels);
+            bool ok = true;
+            if (mock_) {
+                while (!cancelled() && frelit::NowMs() < deadline_ms_)
+                    changed_.wait_for(lock, std::chrono::milliseconds(
+                        std::min<int64_t>(50, deadline_ms_ - frelit::NowMs())));
+            } else {
+                lock.unlock();
+                ok = hardware_.Integrate(exposure.timing, exposure.apgc, [&] {
+                    std::lock_guard<std::mutex> guard(mutex_);
+                    return cancelled();
+                });
+                lock.lock();
             }
-            if (!ok)
-                readout.error = hardware_.LastError().empty() ? "Camera command failed" : hardware_.LastError();
+            if (ok && !cancelled()) {
+                lock.unlock();
+                ok = hardware_.ReadMainFrame(exposure.x, exposure.y, exposure.width, exposure.height,
+                                             exposure.bin, exposure.timing.seconds, readout.pixels);
+                lock.lock();
+            }
+            sensor_busy_ = false;
+            changed_.notify_all();
             last_heartbeat = frelit::NowMs();
-
-            lock.lock();
             temperature_ = hardware_.LastTempC();
-            // Ignore a result if the client aborted or replaced the request during USB I/O.
-            if (request_ && request_->id == exposure.id) {
-                if (starting && ok) {
-                    deadline_ms_ = last_heartbeat + std::llround(exposure.seconds * 1000.0);
-                } else {
-                    completed_ = std::move(readout);
-                    request_.reset();
-                    deadline_ms_ = 0;
-                }
+            deadline_ms_ = 0;
+            if (!cancelled()) {
+                if (!ok)
+                    readout.error = hardware_.LastError().empty() ? "Camera command failed" : hardware_.LastError();
+                completed_ = std::move(readout);
+                request_.reset();
             }
             continue;
         }
@@ -380,9 +400,7 @@ void FReLITCamera::HardwareLoop() {
             last_heartbeat = frelit::NowMs();
         }
 
-        const int64_t wait_ms = deadline_ms_ == 0 ? 50 :
-            std::clamp<int64_t>(deadline_ms_ - frelit::NowMs(), 1, 50);
-        changed_.wait_for(lock, std::chrono::milliseconds(wait_ms));
+        changed_.wait_for(lock, std::chrono::milliseconds(50));
     }
 
     lock.unlock();

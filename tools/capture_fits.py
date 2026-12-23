@@ -32,7 +32,7 @@ def _fits_card(key: str, val, comment: str = "") -> bytes:
     elif isinstance(val, int):
         vstr = str(val).rjust(20)
     elif isinstance(val, float):
-        vstr = f"{val:.6G}".rjust(20)
+        vstr = f"{val:.12G}".rjust(20)
     else:
         s = str(val).replace("'", "''")
         vstr = f"'{s.ljust(8)}'" if len(s) < 8 else f"'{s}'"
@@ -162,7 +162,7 @@ def main():
         cmd = [str(exe), "--port", str(port), "--bind", parsed.hostname or "127.0.0.1"]
         if args.mock:
             cmd.append("--mock")
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        proc = subprocess.Popen(cmd)
 
     c = AlpacaClient(args.url)
     connected = False
@@ -184,7 +184,7 @@ def main():
         ts = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
 
         c.put("/api/v1/camera/0/startexposure", {"Duration": str(args.exp), "Light": "true"})
-        print(f"Started Main 14-bit exposure: {args.exp:.2f}s, gain={args.gain}, temp={temp_c:.1f}C")
+        print(f"Started Main 14-bit exposure: {args.exp:.6f}s, gain={args.gain}, temp={temp_c:.1f}C")
 
         deadline = time.monotonic() + max(args.exp, 0.1) + 45
         while not c.get("/api/v1/camera/0/imageready"):
@@ -192,10 +192,12 @@ def main():
                 raise TimeoutError("Timed out waiting for the Main exposure")
             time.sleep(0.1)
         mimg = c.get_image(0)
-        m_path = out_dir / f"vcmos_main_{ts}_{args.exp:.1f}s_g{args.gain}.fits"
+        seconds = float(c.get("/api/v1/camera/0/lastexposureduration"))
+        m_path = out_dir / f"vcmos_main_{ts}_{seconds:.6f}s_g{args.gain}.fits"
         m_cards = [
             ("INSTRUME", "VirtualCMOS D5100 Main (IMX071 14-bit)", "Native 14-bit MODE 0"),
-            ("EXPTIME", float(args.exp), "Exposure duration (s)"),
+            ("EXPTIME", seconds, "Driver-reported duration (s)"),
+            ("REQTIME", float(args.exp), "Requested duration (s)"),
             ("GAIN", int(args.gain), "Analog gain index (0..300)"),
             ("CCD-TEMP", temp_c, "Sensor thermistor temperature (C)"),
             ("XPIXSZ", 4.78, "Pixel pitch X (um)"),
@@ -208,18 +210,18 @@ def main():
         print(f"Saved {m_path} -> {frame_stats(mimg, is_bayer=True)}")
     finally:
         if connected:
-            try:
-                c.put("/api/v1/camera/0/connected", {"Connected": "false"})
-            except Exception:
-                pass
+            # Do not kill an auto-started server while a latched interval drains.
+            # Leave the server running if communication fails during cleanup.
+            camera = "/api/v1/camera/0/"
+            if proc is not None and c.get(camera + "camerastate") != 0:
+                c.put(camera + "abortexposure", {})
+                print("Waiting for the current exposure to finish before disconnecting.")
+                while c.get(camera + "camerastate") != 0:
+                    time.sleep(0.25)
+            c.put(camera + "connected", {"Connected": "false"})
         if proc is not None:
-            time.sleep(0.5)
             proc.terminate()
-            try:
-                proc.communicate(timeout=10)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.communicate()
+            proc.wait(timeout=10)
 
 
 if __name__ == "__main__":

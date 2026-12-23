@@ -12,6 +12,18 @@ Use a Nikon D5100 as one astronomy camera on Windows or Linux. The main camera u
 
 Use a stock Nikon D5100 with the verified firmware fingerprint `v1.01b`, set the mode dial to **M**, and connect it with a USB data cable. Let one capture application use the camera at a time.
 
+## Interruptible long exposures in 1.3 (experimental)
+
+Extract the [v1.3.0 Windows package](https://github.com/Cubeastron/FReLIT-D5100-Main/releases/tag/v1.3.0) into a separate folder or build from source. Keep the driver and its matching RAM payload together.
+
+All exposures start with the SHR rolling electronic shutter. Below 0.4 s the sensor uses SHR/SVR directly. For longer settings the driver uses PS06 to pause readout while all active rows integrate. The camera clock times the extension. Aborting releases the hold early and discards the single frame. Start the next exposure once the device is idle.
+
+Between captures the sensor returns to PS06 standby to reduce active readout time.
+
+Windows USB tests on one D5100 returned to idle in **0.48–0.79 s** after aborting 30 s exposures. A short capture or USB transfer in progress still needs to finish. Leave power and USB connected until cleanup completes.
+
+The minimum setting is about 232 µs. A 0.00025 s request selects about 261 µs. The estimated line interval is 29 µs and the extension uses a millisecond timer. Times lack external calibration. Full-frame captures reached 60 s. A 300 s request was cancelled after 5.5 s and returned to idle in 0.477 s. The software limit remains 3600 s. Linux 1.3 passed simulated INDI tests in WSL. RDK X5 hardware testing is pending. See the [measurements and limitations](docs/hardware-contract.md).
+
 ## Windows quick start
 
 [Download the portable Windows ZIP](https://github.com/Cubeastron/FReLIT-D5100-Main/releases/latest/download/FReLIT-D5100-Main-Windows.zip), extract it and double-click `VirtualCmosAlpaca.exe`. Refresh the camera list in N.I.N.A. and select `VirtualCMOS D5100 Main (14-bit)`. [Detailed Windows setup](docs/installation.md#windows-and-nina)

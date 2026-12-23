@@ -1,8 +1,9 @@
 // Full-frame Nikon D5100 (v1.01b / Sony IMX071) PTP transport for Linux.
-// Implements the verified hardware contract (docs/hardware-contract.md) for Native 14-bit MODE 0 + PS06.
+// Implements the verified hardware contract (docs/hardware-contract.md) for Native 14-bit MODE 0 + SHR/SVR.
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -31,8 +32,22 @@ static constexpr int      MAIN_HEIGHT   = 3264;
 static constexpr int      MAIN_MAX_BIN  = 4;
 static constexpr const char* PAYLOAD_NAME = "vcmos_d5100_main_raw14.bin";
 
+constexpr int LINE_US = 29;
+constexpr int MIN_LINES = 8;
+constexpr int FRAME_LINES = 3450;
+constexpr double MIN_EXPOSURE = MIN_LINES * LINE_US / 1e6;
+constexpr double MAX_EXPOSURE = 3600.0;
+
+struct ShutterTiming {
+    uint32_t packet;
+    double seconds;
+    uint32_t hold_ms = 0;
+};
+
+ShutterTiming ShutterFor(double seconds);
+
 struct MboxStatus {
-    uint32_t state      = 0; // 1=active, 2=err, 4=cleaned
+    uint32_t state      = 0; // 1=active, 2=err, 3=pending, 4=cleaned, 5=holding
     uint32_t seq        = 0;
     uint32_t last_cmd   = 0;
     uint32_t dt_ms      = 0;
@@ -61,6 +76,7 @@ public:
     bool Open(int gain = 100);
     void Close();
 
+    bool Integrate(ShutterTiming timing, uint32_t apgc, const std::function<bool()>& abort = {});
     bool ExecMbox(uint32_t cmd, uint32_t count, uint32_t apgc, MboxStatus* out = nullptr);
 
     // Start coordinates are unbinned and relative to the active crop. Output dimensions are binned.

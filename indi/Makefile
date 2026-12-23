@@ -16,7 +16,7 @@ all: main d5100_libusb_test
 main: indi_frelit_d5100_main $(MAIN_PAYLOAD)
 
 d5100_libusb_test: d5100_libusb_test.cpp d5100_ptp_usb.cpp d5100_ptp_usb.h
-	$(CXX) $(CXXFLAGS) $(USB_CFLAGS) -o $@ d5100_libusb_test.cpp d5100_ptp_usb.cpp $(USB_LIBS)
+	$(CXX) $(CXXFLAGS) $(USB_CFLAGS) -o $@ d5100_libusb_test.cpp d5100_ptp_usb.cpp $(USB_LIBS) -lz
 
 indi_frelit_d5100_main: indi_frelit_d5100_main.cpp d5100_ptp_usb.cpp d5100_ptp_usb.h
 	$(CXX) $(CXXFLAGS) $(USB_CFLAGS) $(INDI_CFLAGS) -o $@ indi_frelit_d5100_main.cpp d5100_ptp_usb.cpp $(INDI_LIBS) $(USB_LIBS)

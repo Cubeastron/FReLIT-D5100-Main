@@ -13,6 +13,7 @@
 #include <sstream>
 #include <thread>
 #include <unistd.h>
+#include <zlib.h>
 
 namespace frelit {
 
@@ -71,6 +72,29 @@ std::string Hex16(uint16_t v) {
 }
 
 } // namespace
+
+ShutterTiming ShutterFor(double seconds) {
+    // Match the Alpaca driver. Avoid SHR=0 and round across the gap at wraps.
+    if (!std::isfinite(seconds) || seconds < 0 || seconds > MAX_EXPOSURE)
+        return {0, 0};
+    auto total = std::max(MIN_LINES, static_cast<int>(std::lround(seconds * 1e6 / LINE_US)));
+    // Transfer whole 1000-line blocks (29 ms) into the interruptible hold.
+    // SVR=2 and SHR=1..1000 keep all active rows integrating at pause time.
+    const int blocks = seconds < 0.4 ? 0 : (total - (3 * FRAME_LINES - 1) + 999) / 1000;
+    total -= blocks * 1000;
+    int svr = total / FRAME_LINES;
+    int fine = total % FRAME_LINES;
+    if (fine < MIN_LINES / 2) {
+        --svr;
+        fine = FRAME_LINES - 1;
+    } else if (fine < MIN_LINES) {
+        fine = MIN_LINES;
+    }
+    auto word = [](uint32_t n) { return ((n & 255U) << 8) | (n >> 8); };
+    return {(word(svr) << 16) | word(FRAME_LINES - fine),
+            (blocks * 1000 + svr * FRAME_LINES + fine) * static_cast<double>(LINE_US) / 1e6,
+            static_cast<uint32_t>(blocks * LINE_US)};
+}
 
 uint32_t GainToApgc(int gain) {
     if (gain < 0) gain = 0;
@@ -476,11 +500,53 @@ bool D5100UsbHardware::ExecMbox(uint32_t cmd, uint32_t count, uint32_t apgc, Mbo
     ms.lv_rem_sec = Be32(st.data() + 28);
     last_temp_c_ = ThermToC(ms.therm_raw);
     if (out) *out = ms;
-    if (ms.state == 2U) {
-        last_error_ = "Mailbox ERR state=2 cmd=" + std::to_string(cmd);
+    if (ms.state == 2U || (cmd >= 7 && cmd <= 10 && ms.last_cmd != cmd)) {
+        last_error_ = "Mailbox did not acknowledge cmd=" + std::to_string(cmd);
         return false;
     }
     return true;
+}
+
+bool D5100UsbHardware::Integrate(ShutterTiming timing, uint32_t apgc, const std::function<bool()>& abort) {
+    if (!is_open_ || !timing.packet) {
+        last_error_ = "Camera closed or invalid shutter timing";
+        return false;
+    }
+    if (mock_mode_) return true;
+    MboxStatus status;
+    const uint32_t arm = timing.hold_ms ? 9 : 7;
+    if (!ExecMbox(arm, timing.packet, apgc, &status)) return false;
+    if (status.state != 1) {
+        last_error_ = "D5100 did not arm the exposure";
+        return false;
+    }
+    const int64_t start = NowMs();
+    uint32_t seq = status.seq;
+    uint32_t cmd = timing.hold_ms ? 10 : 8;
+    bool cancelled = false;
+    for (;;) {
+        cancelled = cancelled || (abort && abort());
+        const uint32_t target = cmd == 10 && !cancelled ? timing.hold_ms : 0;
+        if (!ExecMbox(cmd, target, 0, &status)) return false;
+        const auto elapsed = NowMs() - start;
+        if (status.seq != ++seq || elapsed > timing.seconds * 1020 + 5000) {
+            last_error_ = "Stale or late shutter response";
+            return false;
+        }
+        if (status.state == 1U) {
+            if (!cancelled && elapsed + 100 < timing.seconds * 980) {
+                last_error_ = "Frame arrived too early for the requested integration";
+                return false;
+            }
+            return true;
+        }
+        if (status.state == 5 && target) continue;
+        if (status.state != 3) {
+            last_error_ = "Unexpected shutter state";
+            return false;
+        }
+        cmd = 8;
+    }
 }
 
 bool D5100UsbHardware::Open(int gain) {
@@ -503,6 +569,11 @@ bool D5100UsbHardware::Open(int gain) {
         payload_.assign(std::istreambuf_iterator<char>(ifs), std::istreambuf_iterator<char>());
         if (payload_.size() != PAYLOAD_SIZE) {
             last_error_ = "Invalid payload size (" + std::to_string(payload_.size()) + ") at " + ppath;
+            return false;
+        }
+        // Guard against installing the older, same-sized payload without the timed hold commands.
+        if (crc32(0, payload_.data(), payload_.size()) != 0x3CA90A1AUL) {
+            last_error_ = "D5100 payload version mismatch. Rebuild the driver and payload together.";
             return false;
         }
     }

@@ -35,6 +35,33 @@ public static class VirtualCmosAlpaca {
     const int MAIN_WIDTH = 4928;
     const int MAIN_HEIGHT = 3264;
 
+    // One exposure spans SVR extra frame periods and FRAME_LINES - SHR lines.
+    const int LINE_US = 29;
+    const int FRAME_LINES = 3450;
+    const int MIN_LINES = 8;
+    const double MAX_SECONDS = 3600.0;
+
+    static uint SensorWord(uint word) {
+        return ((word & 255) << 8) | (word >> 8);
+    }
+
+    static uint ShutterPacket(double requested, out double seconds, out uint holdMs) {
+        if (!(requested >= 0 && requested <= MAX_SECONDS)) throw new ArgumentOutOfRangeException("requested");
+        int total = Math.Max(MIN_LINES, (int)Math.Floor(requested * 1e6 / LINE_US + 0.5));
+        // Keep the sensor part of a long exposure in the safe pause window.
+        // 1000 lines = 29 ms. The remainder always gives SVR=2, SHR=1..1000.
+        int blocks = requested < 0.4 ? 0 : (total - (3 * FRAME_LINES - 1) + 999) / 1000;
+        holdMs = (uint)(blocks * LINE_US);
+        total -= blocks * 1000;
+        int svr = total / FRAME_LINES;
+        int fine = total % FRAME_LINES;
+        // SHR=0 disables the shutter. Choose the nearer tested setting at wraps.
+        if (fine < (MIN_LINES / 2)) { svr--; fine = FRAME_LINES - 1; }
+        else if (fine < MIN_LINES) fine = MIN_LINES;
+        seconds = (blocks * 1000 + svr * FRAME_LINES + fine) * (double)LINE_US / 1e6;
+        return (SensorWord((uint)svr) << 16) | SensorWord((uint)(FRAME_LINES - fine));
+    }
+
     // ---- ASCOM Alpaca Error Codes ----
     const int ERR_NOT_IMPL  = 0x400;
     const int ERR_INV_VAL   = 0x401;
@@ -75,7 +102,7 @@ public static class VirtualCmosAlpaca {
         public bool Connected;
         public int State = STATE_IDLE;
         public bool ImageReady;
-        public int Gain;
+        public int Gain, CaptureGain;
         public int BinX = 1, BinY = 1;
         public int StartX = 0, StartY = 0;
         public int NumX, NumY;
@@ -85,7 +112,7 @@ public static class VirtualCmosAlpaca {
 
         // Pending exposure request
         public bool ReqPending;
-        public bool AbortReq;
+        public volatile bool AbortReq;
         public double ReqDurationSec;
         public bool ReqLight;
         public long ExpStartMs;
@@ -103,8 +130,8 @@ public static class VirtualCmosAlpaca {
             Height = MAIN_HEIGHT;
             PixelUm = 4.78;
             MaxAdu = 16383;
-            MinExpSec = 0.1;
-            MaxExpSec = 3600.0;
+            MinExpSec = MIN_LINES * LINE_US / 1000000.0;
+            MaxExpSec = MAX_SECONDS;
             Gain = 100;
             NumX = Width;
             NumY = Height;
@@ -239,7 +266,7 @@ public static class VirtualCmosAlpaca {
 
     // ---- Hardware Controller (runs exclusively on dedicated STA thread) ----
     class D5100Hardware {
-        public bool IsOpen;
+        public volatile bool IsOpen;
         public string LastError;
 
         Mutex mutex;
@@ -256,6 +283,8 @@ public static class VirtualCmosAlpaca {
                 payload = File.ReadAllBytes(payloadPath);
                 if (payload.Length != PAYLOAD_SIZE) throw new InvalidDataException("Invalid payload size: " + payload.Length);
                 payloadSha = Sha256Hex(payload);
+                if (payloadSha != "185d283bd841eb691c6dad3607db060cd3de43003482c6fec6f5b2f978cd2568")
+                    throw new InvalidDataException("Mismatched D5100 payload. Rebuild or extract the complete driver package.");
             }
         }
 
@@ -272,6 +301,35 @@ public static class VirtualCmosAlpaca {
             double tempC = ThermToC(res[6]);
             g_main.CcdTempC = tempC;
             return res;
+        }
+
+        public void Integrate(uint packet, uint gain, double seconds, uint holdMs) {
+            uint arm = holdMs == 0 ? 7U : 9U;
+            var start = ExecMbox(arm, packet, gain, gain);
+            if (start[0] != 1 || start[2] != arm)
+                throw new InvalidDataException("D5100 did not arm the exposure");
+            long t0 = NowMs();
+            uint seq = start[1];
+            uint cmd = holdMs == 0 ? 8U : 10U;
+            bool cancelled = false;
+            while (true) {
+                cancelled |= g_main.AbortReq || !g_running || !g_wantHwOpen;
+                // The camera clock times the hold. A zero target resumes readout now.
+                uint target = cmd == 10 && !cancelled ? holdMs : 0;
+                var status = ExecMbox(cmd, target, 0, 0);
+                long elapsed = NowMs() - t0;
+                if (status[2] != cmd || status[1] != unchecked(++seq) || elapsed > seconds * 1020 + 5000)
+                    throw new InvalidDataException("Unexpected shutter response");
+                if (status[0] == 1) {
+                    if (!cancelled && elapsed + 100 < seconds * 980)
+                        throw new InvalidDataException("Frame arrived too early for the requested integration");
+                    return;
+                }
+                if (status[0] == 5 && target != 0) continue;
+                if (status[0] != 3)
+                    throw new InvalidDataException("D5100 exposure did not complete");
+                cmd = 8; // Already resumed. Never release twice.
+            }
         }
 
         public bool Open() {
@@ -462,135 +520,101 @@ public static class VirtualCmosAlpaca {
     static volatile bool g_wantHwOpen = false;
     static volatile bool g_hwOpenResult = false;
 
+    // Only this STA thread accesses WPD. No heartbeat or second exposure can
+    // interleave with the arm/poll sequence, including during shutdown.
     static void HardwareLoop() {
         long lastHbMs = NowMs();
-        bool mainActive = false;
-        long mainEndMs = 0;
-
+        var main = g_main;
         while (g_running) {
-            // Handle connect / disconnect transitions
-            if (g_wantHwOpen && !g_hw.IsOpen) {
-                g_hwOpenResult = g_hw.Open();
+            if (g_wantHwOpen != g_hw.IsOpen) {
+                if (g_wantHwOpen) {
+                    g_hwOpenResult = g_hw.Open();
+                    if (!g_hwOpenResult) g_wantHwOpen = false;
+                } else {
+                    g_hw.Close();
+                }
                 lastHbMs = NowMs();
-                mainActive = false;
-                g_hwConnDone.Set();
-                if (!g_hwOpenResult) { g_wantHwOpen = false; continue; }
-            } else if (!g_wantHwOpen && g_hw.IsOpen) {
-                g_hw.Close();
-                mainActive = false;
                 g_hwConnDone.Set();
                 continue;
             }
-            if (!g_hw.IsOpen) {
-                g_hwWake.WaitOne(50);
-                continue;
-            }
-
-            CameraState main = g_main;
-            long now = NowMs();
-
+            if (!g_hw.IsOpen) { g_hwWake.WaitOne(50); continue; }
             try {
-                // 1. Handle Main abort
+                bool pending;
+                double seconds;
+                uint packet, gain, holdMs;
                 lock (main.Sync) {
+                    pending = main.ReqPending;
+                    main.ReqPending = false;
                     if (main.AbortReq) {
+                        main.State = STATE_IDLE;
+                        Monitor.PulseAll(main.Sync);
                         main.AbortReq = false;
-                        main.ReqPending = false;
-                        mainActive = false;
-                        main.State = STATE_IDLE;
-                        Log("[main] Exposure aborted.");
+                        pending = false;
                     }
-                }
-
-                // 2. Start new Main exposure (CMD 6 FLUSH_ALL -> PS06 zero-glow!)
-                bool startMain = false;
-                double mainDur = 0;
-                int mainGain = 0;
-                lock (main.Sync) {
-                    if (!mainActive && main.ReqPending) {
-                        main.ReqPending = false;
-                        startMain = true;
-                        mainDur = main.ReqDurationSec;
-                        mainGain = main.Gain;
-                        main.State = STATE_EXPOSING;
-                        main.ImageReady = false;
-                    }
-                }
-                if (startMain) {
-                    uint gain = GainToApgc(mainGain);
-                    if (!g_mockMode) g_hw.ExecMbox(6, 1, gain, gain);
-                    now = NowMs();
-                    lastHbMs = now;
-                    mainActive = true;
-                    mainEndMs = now + (long)Math.Round(mainDur * 1000.0);
-                    lock (main.Sync) {
-                        main.ExpStartMs = now;
-                        main.ExpEndMs = mainEndMs;
+                    if (pending) {
+                        packet = ShutterPacket(main.ReqDurationSec, out seconds, out holdMs);
+                        gain = GainToApgc(main.CaptureGain);
                         main.LastStartUtc = DateTime.UtcNow;
-                        main.LastDurationSec = mainDur;
+                        main.LastDurationSec = seconds;
+                        main.ExpStartMs = NowMs();
+                        main.ExpEndMs = main.ExpStartMs + (long)Math.Round(seconds * 1000);
+                    } else {
+                        packet = gain = holdMs = 0;
+                        seconds = 0;
                     }
-                    Log(String.Format("[main] Exposure START dur={0:F2}s gain={1} (APGC=0x{2:X2}) {3}x{4} bin={5}",
-                        mainDur, mainGain, GainToApgc(mainGain), main.CaptureNumX, main.CaptureNumY, main.CaptureBin));
                 }
-
-                // 3. Finish Main exposure when due (highest priority!)
-                now = NowMs();
-                if (mainActive && now >= mainEndMs) {
-                    int sx, sy, nx, ny, bn, mg;
-                    lock (main.Sync) {
-                        main.State = STATE_READING;
-                        sx = main.CaptureStartX; sy = main.CaptureStartY;
-                        nx = main.CaptureNumX; ny = main.CaptureNumY; bn = main.CaptureBin;
-                        mg = main.Gain;
+                if (!pending) {
+                    if (!g_mockMode && NowMs() - lastHbMs >= 4000) {
+                        g_hw.ExecMbox(5, 0, 0, 0);
+                        lastHbMs = NowMs();
                     }
-                    uint gain = GainToApgc(mg);
-                    long t0 = NowMs();
-                    if (!g_mockMode) g_hw.ExecMbox(3, 1, gain, gain);
-                    lock (main.Sync) { main.State = STATE_DOWNLOAD; }
-                    ushort[] frame = g_hw.ReadMainFrame(sx, sy, nx, ny, bn);
-                    long dt = NowMs() - t0;
-                    mainActive = false;
-                    lastHbMs = NowMs();
-                    lock (main.Sync) {
-                        main.FrameData = frame;
-                        main.FrameW = nx;
-                        main.FrameH = ny;
-                        main.ImageReady = true;
-                        main.State = STATE_IDLE;
-                    }
-                    Log(String.Format("[main] Exposure DONE {0}x{1} 14-bit (read+dl={2}ms)", nx, ny, dt));
+                    g_hwWake.WaitOne(50);
                     continue;
                 }
 
-                // 4. Silent PS06 mirror-hold heartbeat every 4s (0 SPI, 0 frames, keeps 30,000s countdown refreshed)
-                if (!g_mockMode && now - lastHbMs >= 4000) {
-                    g_hw.ExecMbox(5, 0, 0, 0);
-                    lastHbMs = NowMs();
+                Log(String.Format("[main] Exposure START dur={0:F6}s gain={1} SHR={2} SVR={3} hold={4}ms",
+                    seconds, main.CaptureGain, SensorWord(packet & 65535), SensorWord(packet >> 16), holdMs));
+                if (g_mockMode) {
+                    while (g_running && g_wantHwOpen && !main.AbortReq && NowMs() < main.ExpEndMs)
+                        g_hwWake.WaitOne((int)Math.Max(1, Math.Min(50, main.ExpEndMs - NowMs())));
+                } else {
+                    g_hw.Integrate(packet, gain, seconds, holdMs);
                 }
-
-                // Compute optimal wake sleep
-                int sleepMs = 30;
-                if (mainActive) {
-                    long r = mainEndMs - NowMs();
-                    if (r < sleepMs) sleepMs = (int)Math.Max(1, r);
+                ushort[] frame = null;
+                if (!main.AbortReq && g_running && g_wantHwOpen) {
+                    lock (main.Sync) { main.State = STATE_DOWNLOAD; }
+                    frame = g_hw.ReadMainFrame(main.CaptureStartX, main.CaptureStartY,
+                                               main.CaptureNumX, main.CaptureNumY, main.CaptureBin);
                 }
-                g_hwWake.WaitOne(sleepMs);
+                lastHbMs = NowMs();
+                lock (main.Sync) {
+                    main.State = STATE_IDLE;
+                    Monitor.PulseAll(main.Sync);
+                    main.ImageReady = frame != null && !main.AbortReq && main.Connected;
+                    main.AbortReq = false;
+                    if (!main.ImageReady) { Log("[main] Frame discarded."); continue; }
+                    main.FrameData = frame;
+                    main.FrameW = main.CaptureNumX;
+                    main.FrameH = main.CaptureNumY;
+                }
+                Log(String.Format("[main] Exposure DONE {0}x{1} 14-bit", main.FrameW, main.FrameH));
             } catch (Exception e) {
                 Log("[hw] Loop error: " + e.Message);
-                mainActive = false;
                 lock (main.Sync) {
-                    main.ReqPending = false;
+                    main.ReqPending = main.ImageReady = main.Connected = false;
                     main.State = STATE_IDLE;
-                    main.Connected = false;
+                    Monitor.PulseAll(main.Sync);
                 }
-                g_hw.Close();
                 g_wantHwOpen = false;
+                g_hw.Close();
+                g_hwConnDone.Set();
             }
         }
         if (g_hw.IsOpen) g_hw.Close();
     }
 
     static bool EnsureHardwareState(bool needOpen) {
-        if (needOpen == g_hw.IsOpen) return true;
+        if (needOpen == g_hw.IsOpen) return needOpen == g_wantHwOpen;
         g_hwConnDone.Reset();
         g_wantHwOpen = needOpen;
         g_hwWake.Set();
@@ -782,7 +806,7 @@ public static class VirtualCmosAlpaca {
                             + "<p><b>Hardware:</b> Nikon D5100 (Sony IMX071, v1.01b) &nbsp;|&nbsp; <b>State:</b> {0} &nbsp;|&nbsp; <b>Temp:</b> {1:F1} &deg;C</p>"
                             + "<ul><li><b>camera/0:</b> {2} ({3}x{4}, RGGB, MaxADU={5}) — Connected={6}</li></ul>"
                             + "<p>Mode: {7}. Configure gain and ROI in your capture client.</p></body></html>",
-                            g_hw.IsOpen ? "Active (14-bit MODE 0 + PS06)" : "Standby",
+                            g_hw.IsOpen ? "Active (14-bit MODE 0 + SHR/SVR)" : "Standby",
                             g_main.CcdTempC,
                             g_main.Name, g_main.Width, g_main.Height, g_main.MaxAdu, g_main.Connected,
                             g_mockMode ? "Mock" : "Live USB");
@@ -796,7 +820,7 @@ public static class VirtualCmosAlpaca {
                         return;
                     }
                     if (path == "/management/v1/description") {
-                        var desc = new { ServerName = "VirtualCMOS D5100", Manufacturer = "VirtualCMOS Project", ManufacturerVersion = "1.0.0", Location = "Local USB" };
+                        var desc = new { ServerName = "VirtualCMOS D5100", Manufacturer = "VirtualCMOS Project", ManufacturerVersion = "1.3.0", Location = "Local USB" };
                         SendHttp(ns, 200, "application/json", Encoding.UTF8.GetBytes(JsonVal(desc, cliTx, srvTx)));
                         return;
                     }
@@ -854,8 +878,8 @@ public static class VirtualCmosAlpaca {
                 case "connected":        return JsonVal(c.Connected, cliTx, srvTx);
                 case "name":             return JsonVal(c.Name, cliTx, srvTx);
                 case "description":      return JsonVal("Nikon D5100 Sony IMX071 Full-Frame Native 14-bit VirtualCMOS", cliTx, srvTx);
-                case "driverinfo":       return JsonVal("VirtualCMOS D5100 Native 14-bit MODE 0 + PS06 Alpaca Server", cliTx, srvTx);
-                case "driverversion":    return JsonVal("1.0.0", cliTx, srvTx);
+                case "driverinfo":       return JsonVal("VirtualCMOS D5100 Native 14-bit MODE 0 + SHR/SVR Alpaca Server", cliTx, srvTx);
+                case "driverversion":    return JsonVal("1.3.0", cliTx, srvTx);
                 case "interfaceversion": return JsonVal(3, cliTx, srvTx);
                 case "supportedactions": return JsonVal(new string[0], cliTx, srvTx);
             }
@@ -867,8 +891,10 @@ public static class VirtualCmosAlpaca {
             if (!bool.TryParse(val, out target)) return JsonNoVal(cliTx, srvTx, ERR_INV_VAL, "Invalid Connected boolean");
             lock (g_connLock) {
                 if (target) {
+                    if (!g_wantHwOpen && g_hw.IsOpen)
+                        return JsonNoVal(cliTx, srvTx, ERR_INV_OP, "Waiting for the previous exposure and camera cleanup");
                     if (!EnsureHardwareState(true)) return JsonNoVal(cliTx, srvTx, ERR_DRIVER, "D5100 open failed: " + g_hw.LastError);
-                    lock (c.Sync) { c.Connected = true; }
+                    lock (c.Sync) { if (!c.Connected) { c.State = STATE_IDLE; c.AbortReq = false; } c.Connected = true; }
                     Log("[alpaca] camera/0 CONNECTED");
                 } else {
                     lock (c.Sync) { c.Connected = false; c.ReqPending = false; c.AbortReq = true; }
@@ -896,9 +922,9 @@ public static class VirtualCmosAlpaca {
                 case "electronsperadu":      return JsonVal(Math.Round(2.93 / Math.Pow(2.0, c.Gain / 60.0), 3), cliTx, srvTx);
                 case "exposuremin":          return JsonVal(c.MinExpSec, cliTx, srvTx);
                 case "exposuremax":          return JsonVal(c.MaxExpSec, cliTx, srvTx);
-                case "exposureresolution":   return JsonVal(0.01, cliTx, srvTx);
+                case "exposureresolution":   return JsonVal(LINE_US / 1000000.0, cliTx, srvTx);
                 case "canabortexposure":     return JsonVal(true, cliTx, srvTx);
-                case "canstopexposure":      return JsonVal(true, cliTx, srvTx);
+                case "canstopexposure":      return JsonVal(false, cliTx, srvTx);
                 case "canasymmetricbin":     return JsonVal(false, cliTx, srvTx);
                 case "canfastreadout":       return JsonVal(false, cliTx, srvTx);
                 case "cangetcoolerpower":    return JsonVal(false, cliTx, srvTx);
@@ -983,12 +1009,15 @@ public static class VirtualCmosAlpaca {
                     return JsonNoVal(cliTx, srvTx);
                 case "startexposure": {
                     string ds, ls; double dur; bool light = true;
-                    if (!p.TryGetValue("Duration", out ds) || !double.TryParse(ds, NumberStyles.Float, CultureInfo.InvariantCulture, out dur) || dur < 0.0)
+                    if (!p.TryGetValue("Duration", out ds) || !double.TryParse(ds, NumberStyles.Float, CultureInfo.InvariantCulture, out dur) || double.IsNaN(dur) || double.IsInfinity(dur) || dur < 0.0)
                         return JsonNoVal(cliTx, srvTx, ERR_INV_VAL, "Invalid Duration");
                     if (p.TryGetValue("Light", out ls)) bool.TryParse(ls, out light);
                     if (dur < c.MinExpSec) dur = c.MinExpSec;
                     if (dur > c.MaxExpSec) return JsonNoVal(cliTx, srvTx, ERR_INV_VAL, "Duration exceeds ExposureMax");
                     lock (c.Sync) {
+                        if (!c.Connected) return JsonNoVal(cliTx, srvTx, ERR_NOT_CONN, "Camera not connected");
+                        if (c.State != STATE_IDLE || c.ReqPending)
+                            return JsonNoVal(cliTx, srvTx, ERR_INV_OP, "Exposure already in progress");
                         int maxW = c.Width / c.BinX, maxH = c.Height / c.BinY;
                         int sx = Math.Max(0, Math.Min(c.StartX, maxW - 1));
                         int sy = Math.Max(0, Math.Min(c.StartY, maxH - 1));
@@ -996,6 +1025,7 @@ public static class VirtualCmosAlpaca {
                         int ny = Math.Max(1, Math.Min(c.NumY, maxH - sy));
                         c.CaptureStartX = sx; c.CaptureStartY = sy; c.CaptureNumX = nx; c.CaptureNumY = ny; c.CaptureBin = c.BinX;
                         c.ReqDurationSec = dur;
+                        c.CaptureGain = c.Gain;
                         c.ReqLight = light;
                         c.AbortReq = false;
                         c.ImageReady = false;
@@ -1009,9 +1039,16 @@ public static class VirtualCmosAlpaca {
                     return JsonNoVal(cliTx, srvTx);
                 }
                 case "abortexposure":
-                case "stopexposure":
-                    lock (c.Sync) { c.AbortReq = true; c.ReqPending = false; }
-                    g_hwWake.Set();
+                    lock (c.Sync) {
+                        if (c.State == STATE_IDLE) return JsonNoVal(cliTx, srvTx);
+                        c.AbortReq = true;
+                        c.ReqPending = false;
+                        Log("[main] Cancel requested.");
+                        g_hwWake.Set();
+                        // Return success only after the worker can accept the next frame.
+                        if (!Monitor.Wait(c.Sync, 5000) || c.State != STATE_IDLE || !c.Connected)
+                            return JsonNoVal(cliTx, srvTx, ERR_DRIVER, "Camera did not return to idle after abort");
+                    }
                     return JsonNoVal(cliTx, srvTx);
                 default:
                     return JsonNoVal(cliTx, srvTx, ERR_NOT_IMPL, "Method/Property not implemented: " + act);
@@ -1035,7 +1072,15 @@ public static class VirtualCmosAlpaca {
             return 1;
         }
 
-        g_hw = new D5100Hardware(g_payloadPath);
+        TcpListener listener;
+        try {
+            g_hw = new D5100Hardware(g_payloadPath);
+            listener = new TcpListener(IPAddress.Parse(g_bindIp), g_port);
+            listener.Start();
+        } catch (Exception ex) {
+            Console.Error.WriteLine("Cannot start D5100 server: " + ex.Message);
+            return 1;
+        }
 
         var hwThread = new Thread(HardwareLoop) { Name = "D5100-STA-HW", IsBackground = false };
         hwThread.SetApartmentState(ApartmentState.STA);
@@ -1044,8 +1089,6 @@ public static class VirtualCmosAlpaca {
         var discThread = new Thread(DiscoveryLoop) { Name = "Alpaca-UDP", IsBackground = true };
         discThread.Start();
 
-        var listener = new TcpListener(IPAddress.Parse(g_bindIp), g_port);
-        listener.Start();
         Log(String.Format("[alpaca] VirtualCMOS D5100 Server listening on http://{0}:{1} (mock={2})",
             g_bindIp, g_port, g_mockMode));
         Log("[alpaca]   camera/0: " + g_main.Name + " (" + g_main.Width + "x" + g_main.Height + ")");
@@ -1074,7 +1117,7 @@ public static class VirtualCmosAlpaca {
 
         g_wantHwOpen = false;
         g_hwWake.Set();
-        hwThread.Join(15000);
+        hwThread.Join();
         Log("[alpaca] Exited cleanly.");
         return 0;
     }

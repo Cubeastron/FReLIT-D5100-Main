@@ -21,7 +21,7 @@ class TestFitsWriter(unittest.TestCase):
                 img,
                 [
                     ("BAYERPAT", "RGGB", "Bayer pattern"),
-                    ("EXPTIME", 2.5, "Seconds"),
+                    ("EXPTIME", 30.000007, "Seconds"),
                     ("GAIN", 100, "Gain"),
                 ],
             )
@@ -31,6 +31,7 @@ class TestFitsWriter(unittest.TestCase):
             self.assertIn("BITPIX  =                   16", hdr)
             self.assertIn("BZERO   =                32768", hdr)
             self.assertIn("BAYERPAT= 'RGGB    '", hdr)
+            self.assertIn("EXPTIME =            30.000007", hdr)
             data = np.frombuffer(raw[2880 : 2880 + img.size * 2], dtype=">i2").reshape(img.shape)
             decoded = (data.astype(np.int32) + 32768).astype(np.uint16)
             np.testing.assert_array_equal(decoded, img)

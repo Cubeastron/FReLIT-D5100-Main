@@ -3,7 +3,7 @@
     <devGroup group="CCDs">
         <device label="FReLIT D5100 Full Frame">
             <driver name="FReLIT D5100 Full Frame">indi_frelit_d5100_main</driver>
-            <version>1.0</version>
+            <version>1.3</version>
         </device>
     </devGroup>
 </driversList>

@@ -2,11 +2,11 @@
 
 Hardware-verified on Nikon D5100 / Sony IMX071 silicon:
   - Native 14-bit ADC unlock: IMX071 Still MODE 0 (22-reg diff, reg 0x00 = 0x04) + EI-155 EI_STILL
-    (18 words from camera ROM 0x8FECD914, HMAX = 35.0 us, ~122 ms/frame) + EXPEED 2 D2/D3 16-bit BE DMA
+    (18 words from camera ROM 0x8FECD914, see docs/hardware-contract.md for the timing model) + EXPEED 2 D2/D3 16-bit BE DMA
     (0x4C2C, D250 = 0x2700 [9984 B/row], D274 = 0x2800, C040 = 0x3FFF, 670001F8..210 = 1.0x unity).
   - Sleep latch: 04 01 SHR=0 uses a four-row leading window (WIN_START=64, WIN_H=4)
     before PS06 PowerSave, above the active crop that starts at RAW row 8.
-  - Main (14-bit): 04 00 SHR=1 reads the full 4992x3280 BE16 array into MAIN_BUF (Slot 4).
+  - Main (14-bit): 04 00 with programmed SVR/SHR reads the full 4992x3280 BE16 array into MAIN_BUF (Slot 4).
   - Self-contained CMD_CLEANUP restores IMX071 MODE 1, EI_SEL2 (ROM 0x8FECDA70), original 670001F8..210,
     C040 = 0x3FFC, native LV Slot 5 D2/D3, APGC = 0, irq31/53, and TCB17/18 (zero flash modification).
 """
@@ -34,11 +34,10 @@ from fr80_asm import (
     sys_call,
 )
 
-GUIDE_BUF = 0xE5DB1000  # RAW Pool Slot 3 (32.75 MB, 3280 x 9984 BE16)
 MAIN_BUF = 0xE7CEC000   # RAW Pool Slot 4 (32.75 MB, 3280 x 9984 BE16)
 MBOX = 0xEF560000
 SAVE_BASE = 0xEF560100  # +0x0C: active, +0x10: t_start, +0x20..0x3B: saved 670001F8..210
-EI_STILL = 0x8FECD914   # ROM PARAM_BASE + 0x1718 (18 words, HMAX=35.0us, Still MODE 0)
+EI_STILL = 0x8FECD914   # ROM PARAM_BASE + 0x1718 (18 words, Still MODE 0)
 EI_SEL2 = 0x8FECDA70    # ROM PARAM_BASE + 0x1874 (18 words, HMAX=29.0us, LV MODE 1)
 
 # Verified IMX071 14-bit MODE 0 diff pairs (22 regs, 0x00 terminated, 46 B padded to 48 B)
@@ -59,8 +58,8 @@ def sections(addr):
     hlp.b += bytes.fromhex("040000000000010000000000")
     # +12: latch SHR=0 in a leading window outside the active crop.
     hlp.b += bytes.fromhex("040100000000000040000400")
-    # +24: retained operation 2 packet keeps the verified FR80 payload byte-identical.
-    hlp.b += bytes.fromhex("0401000000000100a0000001")
+    # +24: CMD 7 patches SVR and SHR in a private full-frame packet.
+    hlp.b += bytes.fromhex("040000000000010000000000")
     # +36: pkt_m1_rst     [14 00, SVR=0, SPL=0, SHR=1]
     hlp.b += bytes.fromhex("140000000000010000000000")
     # +48: pairs_m0 (48 B)
@@ -165,26 +164,6 @@ def sections(addr):
     arm_16bit_at = hlp.labels["arm_16bit"]
     restore_d2d3_at = hlp.labels["restore_d2d3"]
 
-    hlp.label("run_dummy_n")
-    hlp.w(0x1781); hlp.w(0x1703)
-    hlp.w(0xA803); hlp.branch(0xEC00, "rd_done")
-    hlp.ldi(2, 30); hlp.w(0xAA23); hlp.branch(0xEC00, "rd_cap_ok")
-    hlp.ldi(3, 30)
-    hlp.label("rd_cap_ok")
-    hlp.w(0x1703)
-    hlp.w(0x8BB5); hlp.ldi(1, 12); hlp.w(0xA615); rel_call(hlp, burst12_at)
-    hlp.w(0x0703)
-    hlp.label("rd_loop")
-    hlp.w(0x1703)
-    rel_call(hlp, ssbrk_at)
-    hlp.ldi(6, 600); rel_call(hlp, wait_irq53_at)
-    hlp.w(0x0703)
-    hlp.w(0xA5F3)
-    hlp.branch(0xE300, "rd_loop")
-    hlp.label("rd_done")
-    hlp.w(0x0703); hlp.w(0x0781); hlp.w(0x9720)
-    run_dummy_n_at = hlp.labels["run_dummy_n"]
-
     hlp.label("set_c040")
     hlp.ldi(2, 0x4000C040); hlp.ldi(3, 4)
     hlp.label("c040_lp")
@@ -199,21 +178,15 @@ def sections(addr):
     hlp.w(0x0781); hlp.w(0x9720)
     wake_ps06_at = hlp.labels["wake_ps06"]
 
-    hlp.label("enter_ps06_fast")
-    hlp.ldi(3, 0); hlp.branch(0xE000, "eps_go")
+    # Standby only. The electronic shutter has already completed.
     hlp.label("enter_ps06")
-    hlp.ldi(3, 1)
-    hlp.label("eps_go")
     hlp.w(0x1781)
-    hlp.w(0xA803); hlp.branch(0xE200, "eps_write06")
     hlp.w(0x8BB5); hlp.ldi(1, 12); hlp.w(0xA615); rel_call(hlp, burst12_at)
     rel_call(hlp, ssbrk_at)
     hlp.ldi(6, 400); rel_call(hlp, wait_irq53_at)
-    hlp.label("eps_write06")
     hlp.ldi(4, 0x00); hlp.ldi(5, 0x06); hlp.ldi(12, 0x00125150); hlp.w(0x971C)
     hlp.w(0x0781); hlp.w(0x9720)
     enter_ps06_at = hlp.labels["enter_ps06"]
-    enter_ps06_fast_at = hlp.labels["enter_ps06_fast"]
 
     q31 = FR80Code(addr["irq31"])
     save_regs(q31); critical(q31)
@@ -239,12 +212,13 @@ def sections(addr):
     m.ldi(3, 4); m.w(0xAA31); m.branch(0xE300, "not_cleanup"); m.jump("cmd_cleanup"); m.label("not_cleanup")
     m.ldi(2, SAVE_BASE + 0x0C); m.w(0x0422); m.ldi(3, 1); m.w(0xAA32); m.branch(0xE200, "act_ok"); m.jump("done_err"); m.label("act_ok")
     for cval, lbl in (
-        (2, "cmd_guide"),
-        (3, "cmd_main"),
-        (5, "cmd_dummy"),
-        (6, "cmd_flush"),
+        (7, "cmd_start"),
+        (8, "cmd_read"),
+        (9, "cmd_start"),
+        (10, "cmd_resume"),
+        (5, "done_active"),
     ):
-        skip = f"not_{lbl}"
+        skip = f"not_{cval}"
         m.ldi(3, cval); m.w(0xAA31); m.branch(0xE300, skip); m.jump(lbl); m.label(skip)
     m.jump("done_err")
 
@@ -290,8 +264,7 @@ def sections(addr):
 
     m.ldi(1, 1); m.ldi(2, SAVE_BASE + 0x0C); m.w(0x1421)
 
-    # CMD 6: FLUSH_ALL
-    m.label("cmd_flush")
+    # Clear the old frame once during initialization.
     rel_call(m, wake_ps06_at)
     m.ldi(2, MBOX + 0x08); m.w(0x0421); rel_call(m, set_apgc_at)
     m.ldi(6, 6); rel_call(m, dly_ms_at)
@@ -301,66 +274,85 @@ def sections(addr):
     rel_call(m, enter_ps06_at)
     m.jump("done_active")
 
-    # CMD 5: DUMMY_WAIT / HEARTBEAT
-    m.label("cmd_dummy")
-    m.ldi(2, MBOX + 0x04); m.w(0x0423)
-    m.w(0xA803); m.branch(0xEC00, "cd_done")
-    rel_call(m, wake_ps06_at)
-    m.ldi(2, MBOX + 0x04); m.w(0x0423)
-    rel_call(m, run_dummy_n_at)
-    rel_call(m, enter_ps06_at)
-    m.label("cd_done")
-    m.jump("done_active")
-
-    # CMD 2: retained for byte-identical payload layout. Full-frame hosts never issue it.
-    m.label("cmd_guide")
-    rel_call(m, wake_ps06_at)
-    m.ldi(2, MBOX + 0x08); m.w(0x0421); rel_call(m, set_apgc_at)
-    m.ldi(6, 1); rel_call(m, dly_ms_at)
-    m.ldi(2, MBOX + 0x04); m.w(0x0423)
-    m.ldi(1, 2); m.w(0xAA13); m.branch(0xEC00, "cg_read")
-    m.w(0xA5F3); m.w(0xA5F3)
-    rel_call(m, run_dummy_n_at)
-
-    m.label("cg_read")
-    m.w(0x0491); m.ldi(2, MBOX + 0x40); m.w(0x1421)
-    m.w(0x8BB5); m.ldi(1, 24); m.w(0xA615); rel_call(m, burst12_at)
-    m.ldi(4, GUIDE_BUF); rel_call(m, arm_16bit_at)
-    rel_call(m, ssbrk_at)
-    m.ldi(6, 600); rel_call(m, wait_irq53_at)
-    m.w(0x0491); m.ldi(2, MBOX + 0x44); m.w(0x1421)
-
-    rel_call(m, restore_d2d3_at)
-    m.w(0x8BB5); m.ldi(1, 12); m.w(0xA615); rel_call(m, burst12_at)
-    m.ldi(2, MBOX + 0x0C); m.w(0x0426)
-    m.w(0xA806); m.branch(0xE300, "cg_s2_fast")
-    m.ldi(6, 400); rel_call(m, wait_irq53_at)
-    m.ldi(6, 10); rel_call(m, dly_ms_at)
-    m.branch(0xE000, "cg_s2_done")
-    m.label("cg_s2_fast")
-    rel_call(m, dly_ms_at)
-    m.label("cg_s2_done")
-    m.w(0x0491); m.ldi(2, MBOX + 0x48); m.w(0x1421)
-    rel_call(m, enter_ps06_fast_at)
-    m.jump("done_active")
-
-    # CMD 3: MAIN_READOUT (14-bit full 4992x3280)
-    m.label("cmd_main")
+    # CMD 7/9: arm a single rolling exposure. The host packs SVR and SHR
+    # in sensor byte order. Preserve the normal full-scan and cleanup packets.
+    m.label("cmd_start")
     rel_call(m, wake_ps06_at)
     m.ldi(2, MBOX + 0x0C); m.w(0x0421); rel_call(m, set_apgc_at)
     m.ldi(6, 6); rel_call(m, dly_ms_at)
-    m.ldi(3, 2); rel_call(m, run_dummy_n_at)
+    m.load(1, MBOX + 6, 2)
+    m.ldi(2, addr["helpers"] + 30); m.w(0x1521)
+    m.load(1, MBOX + 4, 2)
+    m.ldi(2, addr["helpers"] + 26); m.w(0x1521)
 
+    # One standard scan, then one programmable integration. Schedule
+    # normal timing for the following scan so it never repeats the long wait.
+    m.w(0x8BB5); rel_call(m, burst12_at)
+    rel_call(m, ssbrk_at)
+    m.ldi(6, 600); rel_call(m, wait_irq53_at)
+    m.w(0x8BB5); m.ldi(1, 24); m.w(0xA615); rel_call(m, burst12_at)
+    rel_call(m, ssbrk_at)
+    m.ldi(6, 600); rel_call(m, wait_irq53_at)
     m.w(0x8BB5); rel_call(m, burst12_at)
     m.ldi(4, MAIN_BUF); rel_call(m, arm_16bit_at)
     rel_call(m, ssbrk_at)
-    m.ldi(6, 600); rel_call(m, wait_irq53_at)
+    m.load(1, RESULT + 32)
+    m.store(1, RESULT + 36)
+    m.load(1, MBOX); m.ldi(2, 9); m.w(0xAA21); m.branch(0xE300, "arm_done")
+    # CMD 9 always uses SVR=2, SHR=1..1000. Stop the readout clock
+    # after the last row starts integrating and before the first row ends.
+    m.w(0x0495); m.ldi(6, 170)
+    m.label("settle")
+    rel_call(m, dly1_at)
+    m.w(0x0491); m.w(0xAC51); m.w(0xAA16); m.branch(0xEC00, "settled")
+    m.branch(0xE000, "settle")
+    m.label("settled")
+    m.load(5, RESULT + 36); m.w(0xA415)
+    m.load(1, RESULT + 32); m.w(0xAA15); m.branch(0xE300, "arm_missed")
+    m.ldi(4, 0); m.ldi(5, 6); m.ldi(12, 0x00125150); m.w(0x971C)
+    m.w(0x0491); m.store(1, RESULT + 40)
+    m.label("arm_done")
+    m.jump("done_active")
+    m.label("arm_missed")
+    m.jump("done_err")
 
+    # CMD 10: wait up to ~90 ms using the camera clock. Target zero
+    # releases immediately. State 5 means paused, 3 means reading.
+    m.label("cmd_resume")
+    m.load(7, MBOX + 4); m.load(5, RESULT + 40); m.ldi(6, 45)
+    m.label("check_hold")
+    m.w(0x0491); m.w(0xAC51); m.w(0xAA17); m.branch(0xEC00, "resume")
+    rel_call(m, dly1_at)
+    m.w(0xA5F6); m.branch(0xE300, "check_hold")
+    m.ldi(1, 5); m.jump("write_status")
+    m.label("resume")
+    rel_call(m, wake_ps06_at)
+
+    # CMD 8: wait for the same IRQ target across bounded USB calls.
+    # State 3 asks the host to poll again. A missed frame must never be
+    # delivered as a valid exposure, since DMA may have overwritten it.
+    m.label("cmd_read")
+    m.ldi(6, 240)
+    m.load(5, RESULT + 36)
+    m.ldi(7, 2); m.w(0xA675)
+    m.label("wait_frame")
+    m.load(1, RESULT + 32); m.w(0xAA15); m.branch(0xEC00, "frame_end")
+    rel_call(m, dly1_at)
+    m.w(0xA5F6); m.branch(0xE300, "wait_frame")
+    m.ldi(1, 3); m.jump("write_status")
+    m.label("frame_end")
+    m.w(0xAA15); m.branch(0xE200, "on_time")
+    m.ldi(1, 2); m.branch(0xE000, "restore_frame")
+    m.label("on_time")
+    m.ldi(1, 1)
+    m.label("restore_frame")
+    m.w(0x1701)
     rel_call(m, restore_d2d3_at)
     m.ldi(6, 400); rel_call(m, wait_irq53_at)
     m.ldi(6, 400); rel_call(m, wait_irq53_at)
     rel_call(m, enter_ps06_at)
-    m.jump("done_active")
+    m.w(0x0701)
+    m.jump("write_status")
 
     # CMD 4: SELF-CONTAINED CLEANUP
     m.label("cmd_cleanup")
