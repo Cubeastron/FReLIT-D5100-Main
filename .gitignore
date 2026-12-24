@@ -7,3 +7,4 @@ vcmos_d5100_main_raw14.bin
 vcmos_d5100_main_raw14.json
 captures/
 *.fits
+android/build/

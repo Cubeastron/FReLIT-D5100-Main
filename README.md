@@ -2,13 +2,14 @@
 
 [简体中文](README_zh.md)
 
-Use a Nikon D5100 as one astronomy camera on Windows or Linux. The main camera uses the entire **4928 × 3264** active image area in a single exposure and outputs **native 14-bit RGGB** at 1×1. FITS stores the samples in a 16-bit container. The drivers support subframes, binning, gain and simulated capture.
+Use a Nikon D5100 as one astronomy camera on Windows, Linux or Android. The main camera uses the entire **4928 × 3264** active image area in a single exposure and outputs **native 14-bit RGGB** at 1×1. FITS stores the samples in a 16-bit container. All three support subframes and gain. Windows and Linux also support binning and simulated capture.
 
 | Platform | Camera shown in the capture software | From-scratch setup |
 | --- | --- | --- |
 | Windows · N.I.N.A. over ASCOM Alpaca | `VirtualCMOS D5100 Main (14-bit)` · `camera/0` | [Windows and N.I.N.A.](docs/installation.md#windows-and-nina) |
 | RDK X5 · KStars/Ekos Flatpak | `FReLIT D5100 Full Frame` · `indi_frelit_d5100_main` | [RDK X5 with KStars Flatpak](docs/installation.md#rdk-x5-with-kstars-flatpak) |
 | Linux · native KStars/Ekos | `FReLIT D5100 Full Frame` · `indi_frelit_d5100_main` | [Native KStars on Linux](docs/installation.md#native-kstars-on-linux) |
+| Android · USB Host (OTG), arm64 | `Nikon D5100 · FReLIT 1.3 RAW14 (M)` in Indigo Observatory | [Android driver and AAR](android/README.md) |
 
 Use a stock Nikon D5100 with the verified firmware fingerprint `v1.01b`, set the mode dial to **M**, and connect it with a USB data cable. Let one capture application use the camera at a time.
 
@@ -57,7 +58,7 @@ For USB permissions, driver registration, Ekos Auto Connect and your first full-
 
 ## Source and license
 
-The Alpaca bridge, Nikon PTP/USB transport, and FR80 RAM payload are based on [Narrowcat/FReLIT-CMOS](https://github.com/Narrowcat/FReLIT-CMOS). The Windows and Linux drivers, payload builder, and installation instructions are included here. Both builds generate the same payload from the Python sources in `firmware/`. See the [hardware and mailbox contract](docs/hardware-contract.md) for image geometry and the camera-side interface.
+The Alpaca bridge, Nikon PTP/USB transport, and FR80 RAM payload are based on [Narrowcat/FReLIT-CMOS](https://github.com/Narrowcat/FReLIT-CMOS). The Windows, Linux and Android drivers, payload builder, and installation instructions are included here. All three builds generate the same payload from the Python sources in `firmware/`. See the [hardware and mailbox contract](docs/hardware-contract.md) for image geometry and the camera-side interface.
 
 Licensed under [PolyForm Noncommercial 1.0.0](LICENSE).
 

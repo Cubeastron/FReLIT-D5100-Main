@@ -2,13 +2,14 @@
 
 [English](README.md)
 
-在 Windows 或 Linux 上把一台 Nikon D5100 用作一台天文主相机。主摄一次曝光覆盖整个 **4928 × 3264** 有效成像区，1×1 时输出 **原生 14 位 RGGB**。FITS 使用 16 位容器保存像素。驱动支持子帧、合并像素、增益和模拟拍摄。
+在 Windows、Linux 或 Android 上将 Nikon D5100 用作天文主相机。主摄一次曝光覆盖整个 **4928 × 3264** 有效成像区，1×1 时输出 **原生 14 位 RGGB**。FITS 使用 16 位容器保存像素。三个平台均支持子帧和增益。Windows 和 Linux 还支持合并像素和模拟拍摄。
 
 | 平台 | 拍摄软件里的设备 | 从零安装 |
 | --- | --- | --- |
 | Windows · N.I.N.A.（ASCOM Alpaca） | `VirtualCMOS D5100 Main (14-bit)` · `camera/0` | [Windows 与 N.I.N.A.](docs/installation.zh-CN.md#windows-与-nina) |
 | RDK X5 · KStars/Ekos Flatpak | `FReLIT D5100 Full Frame` · `indi_frelit_d5100_main` | [RDK X5 与 KStars Flatpak 本地模式](docs/installation.zh-CN.md#rdk-x5-与-kstars-flatpak-本地模式) |
 | Linux · 原生 KStars/Ekos | `FReLIT D5100 Full Frame` · `indi_frelit_d5100_main` | [Linux 原生 KStars](docs/installation.zh-CN.md#linux-原生-kstars) |
+| Android · 手机 OTG 直连，arm64 | 靛空台中的 `Nikon D5100 · FReLIT 1.3 RAW14 (M)` | [安卓驱动、构建与实测](android/README_zh.md) |
 
 使用原厂 Nikon D5100，已验证的固件指纹为 `v1.01b`。将模式拨盘设为 **M** 档，用 USB 数据线连接。同一时间只让一套拍摄软件使用相机。
 
@@ -57,7 +58,7 @@ USB 权限、驱动注册、Ekos 自动连接和第一张全幅 FITS 的完整�
 
 ## 源码来源与许可
 
-Alpaca 桥接、Nikon PTP/USB 通信和 FR80 RAM 载荷基于 [Narrowcat/FReLIT-CMOS](https://github.com/Narrowcat/FReLIT-CMOS)。本仓库包含 Windows 和 Linux 驱动、载荷生成器及安装说明。两个平台都从 `firmware/` 的 Python 源码生成同一份载荷。成像尺寸和相机端接口见[硬件与邮箱协议](docs/hardware-contract.md)。
+Alpaca 桥接、Nikon PTP/USB 通信和 FR80 RAM 载荷基于 [Narrowcat/FReLIT-CMOS](https://github.com/Narrowcat/FReLIT-CMOS)。本仓库包含 Windows、Linux 和 Android 驱动、载荷生成器及安装说明。三个平台都从 `firmware/` 的 Python 源码生成同一份载荷。成像尺寸和相机端接口见[硬件与邮箱协议](docs/hardware-contract.md)。
 
 采用 [PolyForm Noncommercial 1.0.0](LICENSE) 许可。
 
