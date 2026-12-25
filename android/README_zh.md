@@ -20,7 +20,7 @@ rustup toolchain install 1.95.0 --profile minimal --target aarch64-linux-android
 python android/build.py
 ```
 
-构建脚本从 [firmware](../firmware/) 生成同版相机程序，验证 SHA-256 和 CRC32，校验 [INDI 通信源码](../indi/d5100_ptp_usb.cpp) 版本，只在 `android/build/` 生成适配后的源码和产物。脚本还会检查五个 JNI 入口。Windows 和 Linux 驱动源码保持独立。修改底层协议后需要重新验证再更新校验值。
+构建脚本通过 `UsbBulkTransport` 直接编译共享的 [INDI 通信源码](../indi/d5100_ptp_usb.cpp)（`-DFRELIT_ANDROID`）并从 [firmware](../firmware/) 生成同版相机程序，校验载荷 SHA-256、CRC32 和五个 JNI 入口，只在 `android/build/` 生成产物。
 
 ### 方式一 · 独立安卓应用
 
@@ -43,7 +43,7 @@ fun takeFrame(manager: UsbManager, device: UsbDevice, cancel: AtomicBoolean): By
 }
 ```
 
-每次曝光使用新的 `AtomicBoolean(false)`，停止按钮调用同一对象的 `cancel.set(true)`。等函数返回再重用缓冲区或断开。短曝光或已开始的读图可能需要先完成。连续拍摄时只打开一次相机，用同一个串行工作线程拍摄，空闲时每 4 秒调用一次 `heartbeat()`。发生 I/O 错误时丢弃该帧并关闭会话，等待机身恢复再连接。
+每次曝光使用新的 `AtomicBoolean(false)`，停止按钮调用同一对象的 `cancel.set(true)`；长曝光等待（20 ms 内唤醒）和下载阶段（每 ~958 KB 分块检查）均可取消。等函数返回再重用缓冲区或断开。连续拍摄时只打开一次相机，用同一个串行工作线程拍摄，空闲时每 4 秒调用一次 `heartbeat()`。长曝光期间宿主应用应持有 partial `WakeLock` 避免系统休眠。短曝光掉帧会在底层自动重试最多 2 次，若仍发生可恢复掉帧则抛出 `D5100.MissedFrameException` 而不毒化会话；仅致命传输错误才需要关闭会话并待机身恢复后重连。
 
 - 输出为 4928 × 3264 RGGB14，16 位小端右对齐，整帧 32,169,984 字节。支持 1×1，ROI 起点和尺寸必须为偶数。
 - 请求曝光范围为 232–3,600,000,000 微秒，增益 0–300。默认测试增益为 100。可用 `effectiveUs()` 查询量化后的估计值。曝光时间未经外部标定。
@@ -64,9 +64,12 @@ rustc --edition=2024 --test rust/lib.rs -o build/pixel-tests
 
 运行生成的 `./build/pixel-tests`（Windows 下为 `.\build\pixel-tests.exe`）。Kotlin 测试在靛空台宿主工程中运行。
 
-靛空台 1.3.0-r3 适配器实测单台 D5100，增益 100，全幅预览。三张 30 秒曝光平均到帧间隔约 31.43 秒，包含传输。两次 30 秒曝光在约 5 秒时取消，一次 60 秒曝光在约 8 秒时取消，均未收到多余帧。60 秒完整曝光、保存和序列拍摄尚未在手机上验证。
+在 Android 13 手机（OPPO PEYM00）上使用靛空台 `1.3.0-r4`（5 秒稀疏保活、`ExecReliable` 重试、分块下载取消与可恢复 `MissedFrame` 分级）实测单台 D5100 OTG 通过：
+- `100 ms` 全幅 `4928 × 3264` RGGB14（`32,169,984` 字节）实时预览稳定 `0.7 fps`。
+- **取消后切回 100 ms 回归**：连续 5 轮长曝光（`30 s / 60 s / 600 s / 300 s / 120 s` 跨 5 s 保活窗口）中途取消并立即切回 `100 ms` 预览，随后持续 45 秒全幅连续预览全程稳定 `0.7 fps`，零卡死、零会话失效（此前 `cmd=8` 导致会话失效的已知问题已解决）。
+- 全幅下载/预览中途暂停与恢复正常；完整 `60 s` 全幅长曝光顺利拍完并保存至相册；应用内断开确认日志 `D5100 USB released`。
 
-**已知问题**　取消后切回 100 毫秒预览，曾在 4 帧后报 `Mailbox did not acknowledge cmd=8`，界面帧率仍显示旧值。断开重连后再次取消并切回短曝光，31 秒内收到 21 帧。原因尚未确定。独立 AAR 已通过应用编译和打包验证，真机记录来自共享同一原生库的 Kotlin 适配器。
+独立 AAR 与靛空台 APK 均已构建，Rust（5/5，含 `tests/shutter_golden.json`）和 Kotlin（`FrelitCameraTest`，7/7）单元测试全部通过。
 
 [PolyForm Noncommercial 1.0.0](../LICENSE) · 分发时保留 `assets/THIRD_PARTY_FRELIT.txt`。
 

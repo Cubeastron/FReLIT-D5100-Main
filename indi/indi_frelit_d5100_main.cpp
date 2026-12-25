@@ -23,7 +23,7 @@
 
 namespace {
 
-constexpr int64_t HEARTBEAT_MS = 60000;
+constexpr int64_t HEARTBEAT_MS = frelit::IDLE_HEARTBEAT_MS;
 constexpr int POLL_MS = 250;
 
 std::atomic<bool> terminate_requested {false};
@@ -365,17 +365,26 @@ void FReLITCamera::HardwareLoop() {
                     changed_.wait_for(lock, std::chrono::milliseconds(
                         std::min<int64_t>(50, deadline_ms_ - frelit::NowMs())));
             } else {
-                lock.unlock();
-                ok = hardware_.Integrate(exposure.timing, exposure.apgc, [&] {
+                auto is_cancelled = [&] {
                     std::lock_guard<std::mutex> guard(mutex_);
                     return cancelled();
-                });
+                };
+                auto wait_or_abort = [&](int64_t wait_ms) {
+                    std::unique_lock<std::mutex> guard(mutex_);
+                    return changed_.wait_for(guard, std::chrono::milliseconds(wait_ms), cancelled);
+                };
+                lock.unlock();
+                ok = hardware_.Integrate(exposure.timing, exposure.apgc, is_cancelled, wait_or_abort);
                 lock.lock();
             }
             if (ok && !cancelled()) {
+                auto is_cancelled = [&] {
+                    std::lock_guard<std::mutex> guard(mutex_);
+                    return cancelled();
+                };
                 lock.unlock();
                 ok = hardware_.ReadMainFrame(exposure.x, exposure.y, exposure.width, exposure.height,
-                                             exposure.bin, exposure.timing.seconds, readout.pixels);
+                                             exposure.bin, exposure.timing.seconds, readout.pixels, is_cancelled);
                 lock.lock();
             }
             sensor_busy_ = false;
@@ -383,7 +392,7 @@ void FReLITCamera::HardwareLoop() {
             last_heartbeat = frelit::NowMs();
             temperature_ = hardware_.LastTempC();
             deadline_ms_ = 0;
-            if (!cancelled()) {
+            if (!cancelled() && hardware_.LastErrorKind() != frelit::HardwareError::Cancelled) {
                 if (!ok)
                     readout.error = hardware_.LastError().empty() ? "Camera command failed" : hardware_.LastError();
                 completed_ = std::move(readout);

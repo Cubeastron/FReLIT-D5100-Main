@@ -1,7 +1,15 @@
-// Full-frame Nikon D5100 (v1.01b / Sony IMX071) PTP over libusb.
+// Full-frame Nikon D5100 (v1.01b / Sony IMX071) PTP transport and shutter controller.
 #include "d5100_ptp_usb.h"
 
+#if defined(FRELIT_ANDROID)
+#include "android_usb.hpp"
+#include "bundled_payload.h"
+#include <zlib.h>
+#elif !defined(FRELIT_NO_LIBUSB)
 #include <libusb-1.0/libusb.h>
+#include <unistd.h>
+#include <zlib.h>
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -12,8 +20,6 @@
 #include <fstream>
 #include <sstream>
 #include <thread>
-#include <unistd.h>
-#include <zlib.h>
 
 namespace frelit {
 
@@ -38,6 +44,9 @@ inline void PutLe32(uint8_t* p, uint32_t v) {
     p[2] = static_cast<uint8_t>((v >> 16) & 0xFF);
     p[3] = static_cast<uint8_t>((v >> 24) & 0xFF);
 }
+inline uint16_t Be16(const uint8_t* p) {
+    return (static_cast<uint16_t>(p[0]) << 8) | static_cast<uint16_t>(p[1]);
+}
 inline uint32_t Be32(const uint8_t* p) {
     return (static_cast<uint32_t>(p[0]) << 24) |
            (static_cast<uint32_t>(p[1]) << 16) |
@@ -49,14 +58,6 @@ inline void PutBe32(uint8_t* p, uint32_t v) {
     p[1] = static_cast<uint8_t>((v >> 16) & 0xFF);
     p[2] = static_cast<uint8_t>((v >> 8) & 0xFF);
     p[3] = static_cast<uint8_t>(v & 0xFF);
-}
-
-void SleepMs(int ms) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(ms));
-}
-
-bool FileExists(const std::string& p) {
-    return !p.empty() && ::access(p.c_str(), R_OK) == 0;
 }
 
 std::string Hex32(uint32_t v) {
@@ -71,16 +72,191 @@ std::string Hex16(uint16_t v) {
     return buf;
 }
 
+#if !defined(FRELIT_ANDROID) && !defined(FRELIT_NO_LIBUSB)
+bool FileExists(const std::string& p) {
+    return !p.empty() && ::access(p.c_str(), R_OK) == 0;
+}
+
+class LibusbTransport final : public UsbBulkTransport {
+public:
+    ~LibusbTransport() override { Close(); }
+
+    bool Open(std::string& error) override {
+        if (libusb_init(&ctx_) != 0) {
+            error = "libusb_init failed";
+            return false;
+        }
+        dev_ = libusb_open_device_with_vid_pid(ctx_, NIKON_VID, D5100_PID);
+        if (!dev_) {
+            error = "Nikon D5100 (VID_04B0:PID_0429) not found on USB";
+            Close();
+            return false;
+        }
+
+        libusb_device* dev = libusb_get_device(dev_);
+        libusb_config_descriptor* cfg = nullptr;
+        if (libusb_get_active_config_descriptor(dev, &cfg) != 0 || !cfg) {
+            error = "libusb_get_active_config_descriptor failed";
+            Close();
+            return false;
+        }
+
+        iface_ = -1;
+        ep_in_ = 0;
+        ep_out_ = 0;
+        for (int i = 0; i < cfg->bNumInterfaces && iface_ < 0; ++i) {
+            const libusb_interface& iface = cfg->interface[i];
+            for (int a = 0; a < iface.num_altsetting; ++a) {
+                const libusb_interface_descriptor& alt = iface.altsetting[a];
+                if (alt.bInterfaceClass == 0x06) { // Still Image / PTP
+                    uint8_t bin = 0, bout = 0;
+                    uint16_t minp = 512, moutp = 512;
+                    for (int e = 0; e < alt.bNumEndpoints; ++e) {
+                        const libusb_endpoint_descriptor& ep = alt.endpoint[e];
+                        if ((ep.bmAttributes & LIBUSB_TRANSFER_TYPE_MASK) == LIBUSB_TRANSFER_TYPE_BULK) {
+                            if (ep.bEndpointAddress & LIBUSB_ENDPOINT_IN) {
+                                bin = ep.bEndpointAddress;
+                                minp = ep.wMaxPacketSize ? ep.wMaxPacketSize : 512;
+                            } else {
+                                bout = ep.bEndpointAddress;
+                                moutp = ep.wMaxPacketSize ? ep.wMaxPacketSize : 512;
+                            }
+                        }
+                    }
+                    if (bin && bout) {
+                        iface_ = alt.bInterfaceNumber;
+                        ep_in_ = bin;
+                        ep_out_ = bout;
+                        max_pkt_in_ = minp;
+                        max_pkt_out_ = moutp;
+                        break;
+                    }
+                }
+            }
+        }
+        libusb_free_config_descriptor(cfg);
+
+        if (iface_ < 0) {
+            error = "PTP Still Image interface (class 0x06) not found on D5100";
+            Close();
+            return false;
+        }
+
+        if (libusb_kernel_driver_active(dev_, iface_) == 1) {
+            if (libusb_detach_kernel_driver(dev_, iface_) == 0) {
+                kernel_detached_ = true;
+            }
+        }
+        int rc = libusb_claim_interface(dev_, iface_);
+        if (rc != 0) {
+            error = std::string("libusb_claim_interface failed: ") + libusb_strerror(static_cast<libusb_error>(rc));
+            Close();
+            return false;
+        }
+        ClearHalt();
+        return true;
+    }
+
+    void Close() override {
+        if (dev_) {
+            if (iface_ >= 0) {
+                libusb_release_interface(dev_, iface_);
+                if (kernel_detached_) {
+                    libusb_attach_kernel_driver(dev_, iface_);
+                    kernel_detached_ = false;
+                }
+                iface_ = -1;
+            }
+            libusb_close(dev_);
+            dev_ = nullptr;
+        }
+        if (ctx_) {
+            libusb_exit(ctx_);
+            ctx_ = nullptr;
+        }
+    }
+
+    bool BulkOut(const uint8_t* data, size_t len, int timeout_ms,
+                 size_t& transferred, std::string& error) override {
+        int xfer = 0;
+        int rc = libusb_bulk_transfer(dev_, ep_out_, const_cast<uint8_t*>(data),
+                                      static_cast<int>(len), &xfer, timeout_ms);
+        if (rc != 0) {
+            error = std::string("USB bulk OUT failed: ") + libusb_strerror(static_cast<libusb_error>(rc));
+            return false;
+        }
+        transferred = static_cast<size_t>(std::max(0, xfer));
+        return true;
+    }
+
+    bool BulkIn(uint8_t* data, size_t len, int timeout_ms,
+                size_t& transferred, std::string& error) override {
+        int xfer = 0;
+        int rc = libusb_bulk_transfer(dev_, ep_in_, data, static_cast<int>(len), &xfer, timeout_ms);
+        if (rc != 0) {
+            error = std::string("USB bulk IN failed: ") + libusb_strerror(static_cast<libusb_error>(rc));
+            return false;
+        }
+        transferred = static_cast<size_t>(std::max(0, xfer));
+        return true;
+    }
+
+    void ClearHalt() override {
+        if (dev_) {
+            libusb_clear_halt(dev_, ep_in_);
+            libusb_clear_halt(dev_, ep_out_);
+        }
+    }
+
+    uint16_t MaxPacketIn() const override { return max_pkt_in_; }
+    uint16_t MaxPacketOut() const override { return max_pkt_out_; }
+
+private:
+    libusb_context* ctx_ = nullptr;
+    libusb_device_handle* dev_ = nullptr;
+    int iface_ = -1;
+    bool kernel_detached_ = false;
+    uint8_t ep_in_ = 0;
+    uint8_t ep_out_ = 0;
+    uint16_t max_pkt_in_ = 512;
+    uint16_t max_pkt_out_ = 512;
+};
+#endif
+
 } // namespace
 
+std::string FormatStatus(const MboxStatus& s) {
+    char buf[160];
+    std::snprintf(buf, sizeof(buf),
+                  "state=%u seq=%u last_cmd=%u dt=%ums irq53=%u irq31=%u therm=0x%04X lv_rem=%u",
+                  s.state, s.seq, s.last_cmd, s.dt_ms, s.irq53, s.irq31, s.therm_raw, s.lv_rem_sec);
+    return buf;
+}
+
+#if defined(FRELIT_ANDROID)
 ShutterTiming ShutterFor(double seconds) {
-    // Match the Alpaca driver. Avoid SHR=0 and round across the gap at wraps.
-    if (!std::isfinite(seconds) || seconds < 0 || seconds > MAX_EXPOSURE)
-        return {0, 0};
-    auto total = std::max(MIN_LINES, static_cast<int>(std::lround(seconds * 1e6 / LINE_US)));
-    // Transfer whole 1000-line blocks (29 ms) into the interruptible hold.
+    ShutterTiming t{};
+    t.packet = ::frelit_shutter(seconds, &t.seconds, &t.hold_ms);
+    return t;
+}
+
+uint32_t GainToApgc(int gain) {
+    return ::frelit_gain(gain);
+}
+
+double ThermToC(uint32_t raw) {
+    return ::frelit_temperature(raw);
+}
+#else
+ShutterTiming ShutterFor(double seconds) {
+    // Match tools/shutter_timing.py, C# Alpaca, and Rust Android.
+    if (!std::isfinite(seconds) || seconds < 0.0 || seconds > MAX_EXPOSURE)
+        return {0, 0.0, 0};
+    const double raw_lines = (seconds * 1e6 - T0_US) / LINE_US;
+    int total = std::max(MIN_LINES, static_cast<int>(std::floor(raw_lines + 0.5)));
+    // Transfer whole 1000-line blocks (29 ms at LINE_US=29) into the interruptible hold.
     // SVR=2 and SHR=1..1000 keep all active rows integrating at pause time.
-    const int blocks = seconds < 0.4 ? 0 : (total - (3 * FRAME_LINES - 1) + 999) / 1000;
+    const int blocks = seconds < 0.4 ? 0 : std::max(0, (total - (3 * FRAME_LINES - 1) + 999) / 1000);
     total -= blocks * 1000;
     int svr = total / FRAME_LINES;
     int fine = total % FRAME_LINES;
@@ -91,9 +267,13 @@ ShutterTiming ShutterFor(double seconds) {
         fine = MIN_LINES;
     }
     auto word = [](uint32_t n) { return ((n & 255U) << 8) | (n >> 8); };
-    return {(word(svr) << 16) | word(FRAME_LINES - fine),
-            (blocks * 1000 + svr * FRAME_LINES + fine) * static_cast<double>(LINE_US) / 1e6,
-            static_cast<uint32_t>(blocks * LINE_US)};
+    const double eff_lines = static_cast<double>(blocks) * 1000.0 +
+                             static_cast<double>(svr) * FRAME_LINES +
+                             static_cast<double>(fine);
+    const uint32_t hold_ms = static_cast<uint32_t>(std::floor(static_cast<double>(blocks) * LINE_US + 0.5));
+    return {(word(static_cast<uint32_t>(svr)) << 16) | word(static_cast<uint32_t>(FRAME_LINES - fine)),
+            (eff_lines * LINE_US + T0_US) / 1e6,
+            hold_ms};
 }
 
 uint32_t GainToApgc(int gain) {
@@ -108,6 +288,7 @@ double ThermToC(uint32_t raw) {
     if (c > 80.0) c = 80.0;
     return std::round(c * 10.0) / 10.0;
 }
+#endif
 
 int64_t NowMs() {
     using namespace std::chrono;
@@ -115,6 +296,9 @@ int64_t NowMs() {
 }
 
 std::string D5100UsbHardware::FindPayloadPath(const std::string& explicit_path) {
+#if defined(FRELIT_ANDROID) || defined(FRELIT_NO_LIBUSB)
+    return explicit_path;
+#else
     if (FileExists(explicit_path)) return explicit_path;
     if (const char* env = std::getenv("FRELIT_PAYLOAD")) {
         if (FileExists(env)) return env;
@@ -142,6 +326,7 @@ std::string D5100UsbHardware::FindPayloadPath(const std::string& explicit_path) 
         if (FileExists(c)) return c;
     }
     return "";
+#endif
 }
 
 D5100UsbHardware::D5100UsbHardware(bool mock_mode) : mock_mode_(mock_mode) {}
@@ -150,100 +335,55 @@ D5100UsbHardware::~D5100UsbHardware() {
     Close();
 }
 
+int64_t D5100UsbHardware::NowMsImpl() const {
+    return external_io_ ? external_io_->NowMs() : NowMs();
+}
+
+void D5100UsbHardware::SleepMsImpl(int64_t ms) const {
+    if (ms <= 0) return;
+    if (external_io_) {
+        external_io_->SleepMs(ms);
+    } else {
+        std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+    }
+}
+
+void D5100UsbHardware::ClearHaltImpl() {
+    if (external_io_) {
+        external_io_->ClearHalt();
+    } else if (transport_) {
+        transport_->ClearHalt();
+    }
+}
+
 bool D5100UsbHardware::UsbOpenDevice() {
-    if (libusb_init(&usb_ctx_) != 0) {
-        last_error_ = "libusb_init failed";
+    if (external_transport_) {
+        transport_ = external_transport_;
+    } else {
+#if !defined(FRELIT_ANDROID) && !defined(FRELIT_NO_LIBUSB)
+        owned_transport_ = std::make_unique<LibusbTransport>();
+        transport_ = owned_transport_.get();
+#else
+        last_error_ = "No USB transport configured";
+        last_error_kind_ = HardwareError::Transport;
+        return false;
+#endif
+    }
+    if (!transport_->Open(last_error_)) {
+        last_error_kind_ = HardwareError::Transport;
+        transport_ = nullptr;
+        owned_transport_.reset();
         return false;
     }
-    usb_dev_ = libusb_open_device_with_vid_pid(usb_ctx_, NIKON_VID, D5100_PID);
-    if (!usb_dev_) {
-        last_error_ = "Nikon D5100 (VID_04B0:PID_0429) not found on USB";
-        UsbCloseDevice();
-        return false;
-    }
-
-    libusb_device* dev = libusb_get_device(usb_dev_);
-    libusb_config_descriptor* cfg = nullptr;
-    if (libusb_get_active_config_descriptor(dev, &cfg) != 0 || !cfg) {
-        last_error_ = "libusb_get_active_config_descriptor failed";
-        UsbCloseDevice();
-        return false;
-    }
-
-    usb_iface_ = -1;
-    ep_in_ = 0;
-    ep_out_ = 0;
-    for (int i = 0; i < cfg->bNumInterfaces && usb_iface_ < 0; ++i) {
-        const libusb_interface& iface = cfg->interface[i];
-        for (int a = 0; a < iface.num_altsetting; ++a) {
-            const libusb_interface_descriptor& alt = iface.altsetting[a];
-            if (alt.bInterfaceClass == 0x06) { // Still Image / PTP
-                uint8_t bin = 0, bout = 0;
-                uint16_t minp = 512, moutp = 512;
-                for (int e = 0; e < alt.bNumEndpoints; ++e) {
-                    const libusb_endpoint_descriptor& ep = alt.endpoint[e];
-                    if ((ep.bmAttributes & LIBUSB_TRANSFER_TYPE_MASK) == LIBUSB_TRANSFER_TYPE_BULK) {
-                        if (ep.bEndpointAddress & LIBUSB_ENDPOINT_IN) {
-                            bin = ep.bEndpointAddress;
-                            minp = ep.wMaxPacketSize ? ep.wMaxPacketSize : 512;
-                        } else {
-                            bout = ep.bEndpointAddress;
-                            moutp = ep.wMaxPacketSize ? ep.wMaxPacketSize : 512;
-                        }
-                    }
-                }
-                if (bin && bout) {
-                    usb_iface_ = alt.bInterfaceNumber;
-                    ep_in_ = bin;
-                    ep_out_ = bout;
-                    max_pkt_in_ = minp;
-                    max_pkt_out_ = moutp;
-                    break;
-                }
-            }
-        }
-    }
-    libusb_free_config_descriptor(cfg);
-
-    if (usb_iface_ < 0) {
-        last_error_ = "PTP Still Image interface (class 0x06) not found on D5100";
-        UsbCloseDevice();
-        return false;
-    }
-
-    if (libusb_kernel_driver_active(usb_dev_, usb_iface_) == 1) {
-        if (libusb_detach_kernel_driver(usb_dev_, usb_iface_) == 0) {
-            kernel_detached_ = true;
-        }
-    }
-    int rc = libusb_claim_interface(usb_dev_, usb_iface_);
-    if (rc != 0) {
-        last_error_ = std::string("libusb_claim_interface failed: ") + libusb_strerror(static_cast<libusb_error>(rc));
-        UsbCloseDevice();
-        return false;
-    }
-    libusb_clear_halt(usb_dev_, ep_in_);
-    libusb_clear_halt(usb_dev_, ep_out_);
     return true;
 }
 
 void D5100UsbHardware::UsbCloseDevice() {
-    if (usb_dev_) {
-        if (usb_iface_ >= 0) {
-            libusb_release_interface(usb_dev_, usb_iface_);
-            if (kernel_detached_) {
-                libusb_attach_kernel_driver(usb_dev_, usb_iface_);
-                kernel_detached_ = false;
-            }
-            usb_iface_ = -1;
-        }
-        libusb_close(usb_dev_);
-        usb_dev_ = nullptr;
+    if (transport_) {
+        transport_->Close();
+        transport_ = nullptr;
     }
-    if (usb_ctx_) {
-        libusb_exit(usb_ctx_);
-        usb_ctx_ = nullptr;
-    }
+    owned_transport_.reset();
     session_open_ = false;
 }
 
@@ -265,19 +405,25 @@ bool D5100UsbHardware::SendContainer(uint16_t type, uint16_t code, uint32_t txid
 
     size_t sent = 0;
     while (sent < total) {
-        int chunk = static_cast<int>(std::min<size_t>(65536, total - sent));
-        int xfer = 0;
-        int rc = libusb_bulk_transfer(usb_dev_, ep_out_, buf.data() + sent, chunk, &xfer, 10000);
-        if (rc != 0) {
-            last_error_ = std::string("USB bulk OUT failed: ") + libusb_strerror(static_cast<libusb_error>(rc));
+        const size_t chunk = std::min<size_t>(65536, total - sent);
+        size_t xfer = 0;
+        if (!transport_->BulkOut(buf.data() + sent, chunk, 10000, xfer, last_error_)) {
+            last_error_kind_ = HardwareError::Transport;
             return false;
         }
-        sent += static_cast<size_t>(xfer);
+        if (xfer == 0) {
+            last_error_ = "Short USB write";
+            last_error_kind_ = HardwareError::Transport;
+            return false;
+        }
+        sent += xfer;
     }
-    // USB PTP ZLP if total is exact multiple of max packet size
-    if (total > 0 && (total % max_pkt_out_) == 0) {
-        int xfer = 0;
-        libusb_bulk_transfer(usb_dev_, ep_out_, nullptr, 0, &xfer, 2000);
+    // USB PTP ZLP if total is exact multiple of max packet size.
+    const uint16_t max_pkt_out = transport_->MaxPacketOut();
+    if (total > 0 && max_pkt_out > 0 && (total % max_pkt_out) == 0) {
+        size_t xfer = 0;
+        std::string ignored;
+        transport_->BulkOut(nullptr, 0, 2000, xfer, ignored);
     }
     return true;
 }
@@ -285,56 +431,51 @@ bool D5100UsbHardware::SendContainer(uint16_t type, uint16_t code, uint32_t txid
 bool D5100UsbHardware::RecvContainer(uint16_t& out_type, uint16_t& out_code, uint32_t& out_txid,
                                      std::vector<uint8_t>& out_payload, int timeout_ms) {
     std::vector<uint8_t> first(65536);
-    int xfer = 0;
-    int rc = 0;
-    // Skip any stray 0-byte ZLP before header
+    size_t xfer = 0;
+    // Skip any stray 0-byte ZLP before header.
     for (int attempt = 0; attempt < 3; ++attempt) {
-        rc = libusb_bulk_transfer(usb_dev_, ep_in_, first.data(), static_cast<int>(first.size()), &xfer, timeout_ms);
-        if (rc != 0) {
-            last_error_ = std::string("USB bulk IN header failed: ") + libusb_strerror(static_cast<libusb_error>(rc));
+        if (!transport_->BulkIn(first.data(), first.size(), timeout_ms, xfer, last_error_)) {
+            last_error_kind_ = HardwareError::Transport;
             return false;
         }
         if (xfer > 0) break;
     }
     if (xfer < 12) {
         last_error_ = "Short PTP container header: " + std::to_string(xfer) + " bytes";
+        last_error_kind_ = HardwareError::Transport;
         return false;
     }
 
-    uint32_t total = Le32(first.data() + 0);
+    const uint32_t total = Le32(first.data() + 0);
     out_type = Le16(first.data() + 4);
     out_code = Le16(first.data() + 6);
     out_txid = Le32(first.data() + 8);
-    if (total < 12) {
+    if (total < 12 || total > 2U * 1024U * 1024U) {
         last_error_ = "Invalid PTP container length: " + std::to_string(total);
+        last_error_kind_ = HardwareError::Transport;
         return false;
     }
 
-    size_t payload_len = static_cast<size_t>(total) - 12;
+    const size_t payload_len = static_cast<size_t>(total) - 12;
     out_payload.resize(payload_len);
-    size_t got_payload = std::min<size_t>(payload_len, static_cast<size_t>(xfer - 12));
+    size_t got_payload = std::min<size_t>(payload_len, xfer - 12);
     if (got_payload > 0) {
         std::memcpy(out_payload.data(), first.data() + 12, got_payload);
     }
 
-    size_t total_received = static_cast<size_t>(xfer);
     while (got_payload < payload_len) {
-        int want = static_cast<int>(std::min<size_t>(65536, payload_len - got_payload));
-        int n = 0;
-        rc = libusb_bulk_transfer(usb_dev_, ep_in_, out_payload.data() + got_payload, want, &n, timeout_ms);
-        if (rc != 0) {
-            last_error_ = std::string("USB bulk IN data failed: ") + libusb_strerror(static_cast<libusb_error>(rc));
+        const size_t want = std::min<size_t>(65536, payload_len - got_payload);
+        size_t n = 0;
+        if (!transport_->BulkIn(out_payload.data() + got_payload, want, timeout_ms, n, last_error_)) {
+            last_error_kind_ = HardwareError::Transport;
             return false;
         }
-        got_payload += static_cast<size_t>(n);
-        total_received += static_cast<size_t>(n);
-    }
-
-    // Consume trailing ZLP if the last bulk transfer filled an exact multiple of max_pkt_in_
-    if (total > 0 && (total % max_pkt_in_) == 0 && total_received == total) {
-        // Only consume if the camera actually sends a ZLP (very short timeout? NO:
-        // Nikon D5100 PTP does NOT always send ZLP on exact multiples of 512 when container header carries exact length;
-        // and our top loop already skips a 0-byte read before the next RESP container!).
+        if (n == 0) {
+            last_error_ = "Short USB read";
+            last_error_kind_ = HardwareError::Transport;
+            return false;
+        }
+        got_payload += n;
     }
     return true;
 }
@@ -350,6 +491,7 @@ bool D5100UsbHardware::PtpNoData(uint16_t op, const std::vector<uint32_t>& param
     if (!RecvContainer(type, code, rtx, resp)) return false;
     if (type != 3) {
         last_error_ = "Expected PTP RESP (3) for " + Hex16(op) + ", got type=" + std::to_string(type);
+        last_error_kind_ = HardwareError::Transport;
         return false;
     }
     if (rc_out) *rc_out = code;
@@ -368,17 +510,18 @@ bool D5100UsbHardware::PtpReadData(uint16_t op, const std::vector<uint32_t>& par
     if (!RecvContainer(type, code, rtx, payload, 15000)) return false;
 
     if (type == 3) {
-        // Camera returned RESP without DATA (error response)
         data_out.clear();
         if (rc_out) *rc_out = code;
         if (code != 0x2001) {
             last_error_ = "PTP ReadData " + Hex16(op) + " returned rc=" + Hex16(code);
+            last_error_kind_ = HardwareError::Transport;
             return false;
         }
         return true;
     }
     if (type != 2) {
         last_error_ = "Expected PTP DATA (2) for " + Hex16(op) + ", got type=" + std::to_string(type);
+        last_error_kind_ = HardwareError::Transport;
         return false;
     }
     data_out.swap(payload);
@@ -390,6 +533,7 @@ bool D5100UsbHardware::PtpReadData(uint16_t op, const std::vector<uint32_t>& par
     if (rc_out) *rc_out = rcode;
     if (rtype != 3 || rcode != 0x2001) {
         last_error_ = "PTP ReadData " + Hex16(op) + " resp type=" + std::to_string(rtype) + " rc=" + Hex16(rcode);
+        last_error_kind_ = HardwareError::Transport;
         return false;
     }
     return true;
@@ -411,28 +555,87 @@ bool D5100UsbHardware::PtpWriteData(uint16_t op, const std::vector<uint32_t>& pa
     if (rc_out) *rc_out = rcode;
     if (rtype != 3 || rcode != 0x2001) {
         last_error_ = "PTP WriteData " + Hex16(op) + " resp type=" + std::to_string(rtype) + " rc=" + Hex16(rcode);
+        last_error_kind_ = HardwareError::Transport;
         return false;
     }
     return true;
 }
 
-bool D5100UsbHardware::MemRead(uint32_t addr, uint32_t len, std::vector<uint8_t>& out) {
+bool D5100UsbHardware::MemRead(uint32_t addr, uint32_t len, std::vector<uint8_t>& out,
+                               const std::function<bool()>& abort) {
+    if (external_io_) {
+        bool cancelled = false;
+        if (!external_io_->MemRead(addr, len, out, abort, cancelled, last_error_)) {
+            last_error_kind_ = cancelled ? HardwareError::Cancelled : HardwareError::Transport;
+            return false;
+        }
+        return true;
+    }
     out.clear();
     out.reserve(len);
     uint32_t off = 0;
     while (off < len) {
-        uint32_t chunk = std::min<uint32_t>(96U * RAW_STRIDE16, len - off); // 958,464 B < 1 MiB
+        if (abort && abort()) {
+            last_error_ = "Download cancelled";
+            last_error_kind_ = HardwareError::Cancelled;
+            return false;
+        }
+        const uint32_t chunk = std::min<uint32_t>(96U * RAW_STRIDE16, len - off); // 958,464 B < 1 MiB
         std::vector<uint8_t> part;
         if (!PtpReadData(0xFE34, {addr + off, chunk, 0U}, part)) return false;
+        if (part.size() != chunk) {
+            last_error_ = "Short D5100 block";
+            last_error_kind_ = HardwareError::Transport;
+            return false;
+        }
         out.insert(out.end(), part.begin(), part.end());
         off += chunk;
+    }
+    if (abort && abort()) {
+        last_error_ = "Download cancelled";
+        last_error_kind_ = HardwareError::Cancelled;
+        return false;
     }
     return true;
 }
 
 bool D5100UsbHardware::MemWrite(uint32_t addr, const uint8_t* data, size_t len) {
-    uint32_t rel = addr - PARAM_BASE; // unsigned 32-bit wraparound per hardware contract
+    if (external_io_) {
+        if (!external_io_->MemWrite(addr, data, len, last_error_)) {
+            last_error_kind_ = HardwareError::Transport;
+            return false;
+        }
+        return true;
+    }
+    const uint32_t rel = addr - PARAM_BASE; // unsigned 32-bit wraparound per hardware contract
     return PtpWriteData(0xFD31, {rel, static_cast<uint32_t>(len), 0U}, data, len);
+}
+
+bool D5100UsbHardware::ReadBe32(uint32_t addr, uint32_t& value) {
+    std::vector<uint8_t> buf;
+    if (!MemRead(addr, 4, buf) || buf.size() < 4) return false;
+    value = Be32(buf.data());
+    return true;
+}
+
+bool D5100UsbHardware::ReadStatusWords(MboxStatus& out) {
+    std::vector<uint8_t> st;
+    if (!MemRead(MBOX_ADDR + 0x20U, 32, st) || st.size() < 32) {
+        if (last_error_.empty()) last_error_ = "Short mailbox status readback";
+        last_error_kind_ = HardwareError::Transport;
+        return false;
+    }
+    out.state      = Be32(st.data() + 0);
+    out.seq        = Be32(st.data() + 4);
+    out.last_cmd   = Be32(st.data() + 8);
+    out.dt_ms      = Be32(st.data() + 12);
+    out.irq53      = Be32(st.data() + 16);
+    out.irq31      = Be32(st.data() + 20);
+    out.therm_raw  = Be32(st.data() + 24);
+    out.lv_rem_sec = Be32(st.data() + 28);
+    last_status_   = out;
+    last_temp_c_   = ThermToC(out.therm_raw);
+    return true;
 }
 
 bool D5100UsbHardware::GetProp(uint32_t prop, std::vector<uint8_t>& out) {
@@ -450,108 +653,534 @@ bool D5100UsbHardware::DeviceReady() {
         if (rc == 0x2001) return true;
         if (rc != 0x2019) {
             last_error_ = "DeviceReady unexpected rc=" + Hex16(rc);
+            last_error_kind_ = HardwareError::Transport;
             return false;
         }
-        SleepMs(50);
+        SleepMsImpl(50);
     }
     last_error_ = "DeviceReady timeout";
+    last_error_kind_ = HardwareError::Transport;
     return false;
 }
 
-bool D5100UsbHardware::ExecMbox(uint32_t cmd, uint32_t count, uint32_t apgc, MboxStatus* out) {
+bool D5100UsbHardware::ExecReliable(uint32_t cmd, uint32_t count, uint32_t apgc, MboxStatus* out) {
+    last_error_.clear();
+    last_error_kind_ = HardwareError::None;
+
     if (mock_mode_) {
-        if (out) {
-            out->state = (cmd == 4) ? 4U : 1U;
-            out->last_cmd = cmd;
-            out->dt_ms = 120U;
-            out->therm_raw = 0x01E0;
-            out->lv_rem_sec = 30000U;
-        }
-        last_temp_c_ = 22.0;
+        MboxStatus ms;
+        ms.state      = (cmd == 4) ? 4U : 1U;
+        ms.seq        = ++last_seq_;
+        ms.last_cmd   = cmd;
+        ms.dt_ms      = 120U;
+        ms.therm_raw  = 0x01E0;
+        ms.lv_rem_sec = 30000U;
+        seq_known_    = true;
+        last_status_  = ms;
+        last_temp_c_  = 22.0;
+        if (out) *out = ms;
         return true;
     }
+
+    if (!seq_known_) {
+        MboxStatus prev{};
+        for (int i = 0; i < 3; ++i) {
+            if (ReadStatusWords(prev)) {
+                last_seq_ = prev.seq;
+                seq_known_ = true;
+                break;
+            }
+            ClearHaltImpl();
+            SleepMsImpl(50);
+        }
+    }
+    const uint32_t prev_seq = last_seq_;
+    const uint32_t expected_seq = prev_seq + 1U;
+
     uint8_t mb[16];
     PutBe32(mb + 0, cmd);
     PutBe32(mb + 4, count);
     // Keep both gain fields in the on-camera mailbox ABI.
     PutBe32(mb + 8, apgc);
     PutBe32(mb + 12, apgc);
-    if (!MemWrite(MBOX_ADDR, mb, sizeof(mb))) return false;
 
     uint8_t trig[4];
     PutBe32(trig, PAYLOAD_ADDR);
-    if (!MemWrite(TRIGGER_ADDR, trig, sizeof(trig))) return false;
 
-    std::vector<uint8_t> st;
-    if (!MemRead(MBOX_ADDR + 0x20U, 32, st)) return false;
-    if (st.size() < 32) {
-        last_error_ = "Short mailbox status readback";
-        return false;
+    static constexpr int kBackoffMs[MAX_MBOX_RETRIES] = {50, 200, 500};
+    bool trigger_attempted = false;
+    std::string last_transport_err;
+
+    for (int attempt = 0; attempt <= MAX_MBOX_RETRIES; ++attempt) {
+        MboxStatus ms{};
+        bool have_status = false;
+
+        if (attempt > 0) {
+            ClearHaltImpl();
+            SleepMsImpl(kBackoffMs[attempt - 1]);
+            if (trigger_attempted && seq_known_) {
+                // Non-idempotent trigger may already have executed: read status first.
+                if (!ReadStatusWords(ms)) {
+                    last_transport_err = last_error_;
+                    continue;
+                }
+                if (ms.seq == expected_seq && ms.last_cmd == cmd) {
+                    have_status = true;
+                } else if (ms.seq == prev_seq) {
+                    // Confirmed not executed; safe to resend mailbox + trigger.
+                    trigger_attempted = false;
+                } else {
+                    last_error_kind_ = HardwareError::Transport;
+                    last_error_ = "Mailbox seq desync after USB error (cmd=" + std::to_string(cmd) +
+                                  " prev_seq=" + std::to_string(prev_seq) +
+                                  " expected_seq=" + std::to_string(expected_seq) +
+                                  ") [" + FormatStatus(ms) + "]";
+                    if (out) *out = ms;
+                    return false;
+                }
+            }
+        }
+
+        if (!have_status) {
+            if (!MemWrite(MBOX_ADDR, mb, sizeof(mb))) {
+                last_transport_err = last_error_;
+                trigger_attempted = false;
+                continue;
+            }
+            trigger_attempted = true;
+            if (!MemWrite(TRIGGER_ADDR, trig, sizeof(trig))) {
+                last_transport_err = last_error_;
+                continue;
+            }
+            if (!ReadStatusWords(ms)) {
+                last_transport_err = last_error_;
+                continue;
+            }
+        }
+
+        if (seq_known_ && ms.seq != expected_seq) {
+            last_error_kind_ = HardwareError::Transport;
+            last_error_ = "Unexpected mailbox seq for cmd=" + std::to_string(cmd) +
+                          " (expected=" + std::to_string(expected_seq) + ") [" + FormatStatus(ms) + "]";
+            if (out) *out = ms;
+            return false;
+        }
+        last_seq_ = ms.seq;
+        seq_known_ = true;
+        if (out) *out = ms;
+
+        if (ms.last_cmd != cmd) {
+            last_error_kind_ = HardwareError::Transport;
+            last_error_ = "Mailbox command mismatch (wanted=" + std::to_string(cmd) +
+                          ") [" + FormatStatus(ms) + "]";
+            return false;
+        }
+        if (ms.state == 2U) {
+            if (cmd == 8U) {
+                last_error_kind_ = HardwareError::MissedFrame;
+                last_error_ = "Missed frame on cmd=8 [" + FormatStatus(ms) + "]";
+            } else if (cmd == 9U) {
+                last_error_kind_ = HardwareError::ArmMissed;
+                last_error_ = "Arm missed on cmd=9 [" + FormatStatus(ms) + "]";
+            } else {
+                last_error_kind_ = HardwareError::Transport;
+                last_error_ = "Mailbox error state=2 on cmd=" + std::to_string(cmd) +
+                              " [" + FormatStatus(ms) + "]";
+            }
+            return false;
+        }
+        last_error_kind_ = HardwareError::None;
+        return true;
     }
 
-    MboxStatus ms;
-    ms.state      = Be32(st.data() + 0);
-    ms.seq        = Be32(st.data() + 4);
-    ms.last_cmd   = Be32(st.data() + 8);
-    ms.dt_ms      = Be32(st.data() + 12);
-    ms.irq53      = Be32(st.data() + 16);
-    ms.irq31      = Be32(st.data() + 20);
-    ms.therm_raw  = Be32(st.data() + 24);
-    ms.lv_rem_sec = Be32(st.data() + 28);
-    last_temp_c_ = ThermToC(ms.therm_raw);
-    if (out) *out = ms;
-    if (ms.state == 2U || (cmd >= 7 && cmd <= 10 && ms.last_cmd != cmd)) {
-        last_error_ = "Mailbox did not acknowledge cmd=" + std::to_string(cmd);
-        return false;
-    }
-    return true;
+    last_error_kind_ = HardwareError::Transport;
+    last_error_ = "Mailbox transport failed after " + std::to_string(MAX_MBOX_RETRIES) +
+                  " retries (cmd=" + std::to_string(cmd) + "): " + last_transport_err +
+                  " [last: " + FormatStatus(last_status_) + "]";
+    return false;
 }
 
-bool D5100UsbHardware::Integrate(ShutterTiming timing, uint32_t apgc, const std::function<bool()>& abort) {
+bool D5100UsbHardware::DrainPendingFrame(bool discard_errors, MboxStatus* last_out) {
+    const int64_t deadline = NowMsImpl() + 20000;
+    for (;;) {
+        MboxStatus st{};
+        const bool ok = ExecReliable(8, 0, 0, &st);
+        if (last_out) *last_out = st;
+        if (!ok) {
+            if (last_error_kind_ == HardwareError::MissedFrame && discard_errors) {
+                // cmd8 already ran restore_frame + enter_ps06 before returning state=2.
+                last_error_.clear();
+                last_error_kind_ = HardwareError::None;
+                return true;
+            }
+            return false;
+        }
+        if (st.state == 1U) {
+            return true;
+        }
+        if (st.state != 3U) {
+            last_error_kind_ = HardwareError::Transport;
+            last_error_ = "Unexpected state while draining frame [" + FormatStatus(st) + "]";
+            return false;
+        }
+        if (NowMsImpl() > deadline) {
+            last_error_kind_ = HardwareError::Transport;
+            last_error_ = "Timed out draining pending frame [" + FormatStatus(st) + "]";
+            return false;
+        }
+    }
+}
+
+bool D5100UsbHardware::WaitOrAbort(int64_t ms, const std::function<bool()>& abort,
+                                   const std::function<bool(int64_t)>& wait_fn) {
+    if (ms <= 0) return abort && abort();
+    if (wait_fn) return wait_fn(ms);
+
+    const int64_t end = NowMsImpl() + ms;
+    while (true) {
+        if (abort && abort()) return true;
+        const int64_t rem = end - NowMsImpl();
+        if (rem <= 0) return false;
+        SleepMsImpl(std::min<int64_t>(20, rem));
+    }
+}
+
+bool D5100UsbHardware::Integrate(ShutterTiming timing, uint32_t apgc,
+                                 const std::function<bool()>& abort,
+                                 const std::function<bool(int64_t)>& wait_or_abort) {
+    last_error_.clear();
+    last_error_kind_ = HardwareError::None;
     if (!is_open_ || !timing.packet) {
         last_error_ = "Camera closed or invalid shutter timing";
+        last_error_kind_ = HardwareError::InvalidArgument;
+        return false;
+    }
+    if (abort && abort()) {
+        last_error_ = "Exposure cancelled";
+        last_error_kind_ = HardwareError::Cancelled;
         return false;
     }
     if (mock_mode_) return true;
-    MboxStatus status;
-    const uint32_t arm = timing.hold_ms ? 9 : 7;
-    if (!ExecMbox(arm, timing.packet, apgc, &status)) return false;
-    if (status.state != 1) {
-        last_error_ = "D5100 did not arm the exposure";
+
+    // ---- Short exposure (< 0.4 s): cmd7 + cmd8, auto-retry MissedFrame up to 2 times ----
+    if (timing.hold_ms == 0) {
+        for (int shot = 0; shot <= MAX_SHORT_MISSED_RETRIES; ++shot) {
+            if (abort && abort()) {
+                last_error_ = "Exposure cancelled";
+                last_error_kind_ = HardwareError::Cancelled;
+                return false;
+            }
+            MboxStatus start{};
+            if (!ExecReliable(7, timing.packet, apgc, &start)) return false;
+            if (start.state != 1U) {
+                last_error_kind_ = HardwareError::Transport;
+                last_error_ = "D5100 did not arm short exposure [" + FormatStatus(start) + "]";
+                return false;
+            }
+            const int64_t t0 = NowMsImpl();
+            bool cancelled = false;
+            bool retry_shot = false;
+            for (;;) {
+                cancelled = cancelled || (abort && abort());
+                MboxStatus st{};
+                if (!ExecReliable(8, 0, 0, &st)) {
+                    if (last_error_kind_ == HardwareError::MissedFrame) {
+                        if (cancelled) {
+                            last_error_ = "Exposure cancelled";
+                            last_error_kind_ = HardwareError::Cancelled;
+                            return false;
+                        }
+                        if (shot < MAX_SHORT_MISSED_RETRIES) {
+                            retry_shot = true;
+                            break;
+                        }
+                        return false;
+                    }
+                    return false;
+                }
+                const int64_t elapsed = NowMsImpl() - t0;
+                if (st.state == 1U) {
+                    if (cancelled) {
+                        last_error_ = "Exposure cancelled";
+                        last_error_kind_ = HardwareError::Cancelled;
+                        return false;
+                    }
+                    if (elapsed + 100 < timing.seconds * 980.0) {
+                        last_error_kind_ = HardwareError::Transport;
+                        last_error_ = "Frame arrived too early for the requested integration [" +
+                                      FormatStatus(st) + "]";
+                        return false;
+                    }
+                    return true;
+                }
+                if (st.state != 3U) {
+                    last_error_kind_ = HardwareError::Transport;
+                    last_error_ = "Unexpected short-exposure state [" + FormatStatus(st) + "]";
+                    return false;
+                }
+                if (elapsed > timing.seconds * 1020.0 + 5000.0) {
+                    last_error_kind_ = HardwareError::Transport;
+                    last_error_ = "Short exposure timed out [" + FormatStatus(st) + "]";
+                    return false;
+                }
+            }
+            if (!retry_shot) break;
+        }
         return false;
     }
-    const int64_t start = NowMs();
-    uint32_t seq = status.seq;
-    uint32_t cmd = timing.hold_ms ? 10 : 8;
-    bool cancelled = false;
-    for (;;) {
-        cancelled = cancelled || (abort && abort());
-        const uint32_t target = cmd == 10 && !cancelled ? timing.hold_ms : 0;
-        if (!ExecMbox(cmd, target, 0, &status)) return false;
-        const auto elapsed = NowMs() - start;
-        if (status.seq != ++seq || elapsed > timing.seconds * 1020 + 5000) {
-            last_error_ = "Stale or late shutter response";
+
+    // ---- Long exposure (>= 0.4 s): cmd9 + sparse cmd10 keepalive + final tight poll + cmd8 ----
+    int64_t t_arm_start = 0;
+    MboxStatus start{};
+    for (int arm_try = 0; arm_try <= MAX_ARM_RETRIES; ++arm_try) {
+        if (abort && abort()) {
+            last_error_ = "Exposure cancelled";
+            last_error_kind_ = HardwareError::Cancelled;
             return false;
         }
-        if (status.state == 1U) {
-            if (!cancelled && elapsed + 100 < timing.seconds * 980) {
-                last_error_ = "Frame arrived too early for the requested integration";
+        t_arm_start = NowMsImpl();
+        if (ExecReliable(9, timing.packet, apgc, &start)) {
+            if (start.state == 1U) break;
+            last_error_kind_ = HardwareError::Transport;
+            last_error_ = "D5100 did not arm long exposure [" + FormatStatus(start) + "]";
+            return false;
+        }
+        if (last_error_kind_ == HardwareError::ArmMissed) {
+            // DMA still points to MAIN_BUF and sensor is not in PS06. Drain via cmd8 before retrying.
+            if (!DrainPendingFrame(/*discard_errors=*/true)) return false;
+            if (abort && abort()) {
+                last_error_ = "Exposure cancelled";
+                last_error_kind_ = HardwareError::Cancelled;
+                return false;
+            }
+            if (arm_try < MAX_ARM_RETRIES) continue;
+            last_error_kind_ = HardwareError::ArmMissed;
+            last_error_ = "D5100 arm_missed after retries [" + FormatStatus(start) + "]";
+            return false;
+        }
+        return false;
+    }
+
+    const int64_t host_pause_ms = NowMsImpl();
+    const int64_t fallback_final_ms =
+        timing_cfg_.final_ms + static_cast<int64_t>(std::ceil(static_cast<double>(timing.hold_ms) * 0.002));
+
+    bool use_cam_clock = false;
+    uint32_t cam_pause_ts = 0;
+    int64_t final_ms = fallback_final_ms;
+    int64_t cam_left_cache_ms = static_cast<int64_t>(timing.hold_ms);
+    int64_t cam_left_sample_host_ms = host_pause_ms;
+
+    if (timing_cfg_.use_camera_clock) {
+        uint32_t pause_ts = 0;
+        uint32_t cam_now = 0;
+        if (ReadBe32(CAM_PAUSE_TS_ADDR, pause_ts) && ReadBe32(CAM_CLOCK_ADDR, cam_now)) {
+            const uint32_t init_elapsed = cam_now - pause_ts;
+            if (init_elapsed < 5000U) {
+                use_cam_clock = true;
+                cam_pause_ts = pause_ts;
+                final_ms = timing_cfg_.final_ms;
+                cam_left_cache_ms = static_cast<int64_t>(timing.hold_ms) - static_cast<int64_t>(init_elapsed);
+                cam_left_sample_host_ms = NowMsImpl();
+            }
+        }
+    }
+
+    auto sample_remaining_ms = [&](bool query_camera) -> int64_t {
+        if (use_cam_clock && query_camera) {
+            uint32_t cam_now = 0;
+            if (ReadBe32(CAM_CLOCK_ADDR, cam_now)) {
+                const uint32_t elapsed = cam_now - cam_pause_ts;
+                if (elapsed <= timing.hold_ms + 60000U) {
+                    cam_left_cache_ms = static_cast<int64_t>(timing.hold_ms) - static_cast<int64_t>(elapsed);
+                    cam_left_sample_host_ms = NowMsImpl();
+                    return cam_left_cache_ms;
+                }
+            }
+            // Clock became unreadable or wrapped unexpectedly: fall back to host clock.
+            use_cam_clock = false;
+            final_ms = fallback_final_ms;
+        }
+        if (use_cam_clock) {
+            return cam_left_cache_ms - (NowMsImpl() - cam_left_sample_host_ms);
+        }
+        return static_cast<int64_t>(timing.hold_ms) - (NowMsImpl() - host_pause_ms);
+    };
+
+    int64_t last_call_ms = host_pause_ms;
+    bool in_final_phase = false;
+    bool cancelled = false;
+    bool resumed = false;
+    MboxStatus st{};
+
+    const int64_t max_total_ms = static_cast<int64_t>(timing.seconds * 1020.0 + 5000.0);
+
+    for (;;) {
+        cancelled = cancelled || (abort && abort());
+        if (cancelled) {
+            // Release PS06 immediately with target=0, then drain any pending readout frame.
+            const bool ok = ExecReliable(10, 0, 0, &st);
+            if (!ok) {
+                if (last_error_kind_ == HardwareError::MissedFrame) {
+                    last_error_ = "Exposure cancelled";
+                    last_error_kind_ = HardwareError::Cancelled;
+                    return false;
+                }
+                return false;
+            }
+            if (st.state == 3U) {
+                if (!DrainPendingFrame(/*discard_errors=*/true, &st)) return false;
+            } else if (st.state != 1U) {
+                last_error_kind_ = HardwareError::Transport;
+                last_error_ = "Unexpected state after cancel cmd=10(0) [" + FormatStatus(st) + "]";
+                return false;
+            }
+            last_error_ = "Exposure cancelled";
+            last_error_kind_ = HardwareError::Cancelled;
+            return false;
+        }
+
+        if (NowMsImpl() - t_arm_start > max_total_ms) {
+            last_error_kind_ = HardwareError::Transport;
+            last_error_ = "Long exposure timed out during hold [" + FormatStatus(last_status_) + "]";
+            return false;
+        }
+
+        const int64_t left = sample_remaining_ms(/*query_camera=*/false);
+        if (left <= final_ms) {
+            in_final_phase = true;
+        }
+
+        if (in_final_phase || (NowMsImpl() - last_call_ms >= timing_cfg_.keepalive_ms)) {
+            if (!ExecReliable(10, timing.hold_ms, 0, &st)) {
+                return false;
+            }
+            last_call_ms = NowMsImpl();
+            if (st.state == 1U) {
+                if (cancelled || (abort && abort())) {
+                    last_error_ = "Exposure cancelled";
+                    last_error_kind_ = HardwareError::Cancelled;
+                    return false;
+                }
+                const int64_t elapsed = NowMsImpl() - t_arm_start;
+                if (elapsed + 100 < timing.seconds * 980.0) {
+                    last_error_kind_ = HardwareError::Transport;
+                    last_error_ = "Frame arrived too early for the requested integration [" +
+                                  FormatStatus(st) + "]";
+                    return false;
+                }
+                return true;
+            }
+            if (st.state == 3U) {
+                resumed = true;
+                break;
+            }
+            if (st.state != 5U) {
+                last_error_kind_ = HardwareError::Transport;
+                last_error_ = "Unexpected hold state on cmd=10 [" + FormatStatus(st) + "]";
+                return false;
+            }
+            if (!in_final_phase) {
+                // Re-sync remaining time from on-camera clock once per keepalive cycle.
+                if (sample_remaining_ms(/*query_camera=*/true) <= final_ms) {
+                    in_final_phase = true;
+                }
+            }
+            continue;
+        }
+
+        const int64_t until_final = std::max<int64_t>(0, left - final_ms);
+        const int64_t until_keepalive = std::max<int64_t>(0, timing_cfg_.keepalive_ms - (NowMsImpl() - last_call_ms));
+        const int64_t sleep_ms = std::min(until_final, until_keepalive);
+        if (sleep_ms > 0 && WaitOrAbort(sleep_ms, abort, wait_or_abort)) {
+            cancelled = true;
+        }
+    }
+
+    // ---- Readout loop (cmd8 only; never release cmd10 twice) ----
+    if (!resumed) return false;
+    for (;;) {
+        cancelled = cancelled || (abort && abort());
+        if (!ExecReliable(8, 0, 0, &st)) {
+            if (last_error_kind_ == HardwareError::MissedFrame && cancelled) {
+                last_error_ = "Exposure cancelled";
+                last_error_kind_ = HardwareError::Cancelled;
+            }
+            return false;
+        }
+        const int64_t elapsed = NowMsImpl() - t_arm_start;
+        if (st.state == 1U) {
+            if (cancelled) {
+                last_error_ = "Exposure cancelled";
+                last_error_kind_ = HardwareError::Cancelled;
+                return false;
+            }
+            if (elapsed + 100 < timing.seconds * 980.0) {
+                last_error_kind_ = HardwareError::Transport;
+                last_error_ = "Frame arrived too early for the requested integration [" +
+                              FormatStatus(st) + "]";
                 return false;
             }
             return true;
         }
-        if (status.state == 5 && target) continue;
-        if (status.state != 3) {
-            last_error_ = "Unexpected shutter state";
+        if (st.state != 3U) {
+            last_error_kind_ = HardwareError::Transport;
+            last_error_ = "Unexpected readout state on cmd=8 [" + FormatStatus(st) + "]";
             return false;
         }
-        cmd = 8;
+        if (elapsed > max_total_ms) {
+            last_error_kind_ = HardwareError::Transport;
+            last_error_ = "Long exposure timed out during readout [" + FormatStatus(st) + "]";
+            return false;
+        }
     }
+}
+
+bool D5100UsbHardware::ProbeClock(ClockProbeSample& out, bool send_heartbeat) {
+    out = ClockProbeSample{};
+    out.host_ms = NowMsImpl();
+    if (!is_open_) {
+        last_error_ = "Camera is not open";
+        last_error_kind_ = HardwareError::InvalidArgument;
+        return false;
+    }
+    if (mock_mode_) {
+        out.cam_clock_ok = true;
+        out.cam_clock = static_cast<uint32_t>(out.host_ms);
+        out.pause_ts_ok = true;
+        out.pause_ts = 0;
+        out.lv_hold_ok = true;
+        out.lv_hold_raw = 29995;
+        out.status_ok = true;
+        out.status = last_status_;
+        return true;
+    }
+
+    if (send_heartbeat) {
+        if (!ExecReliable(5, 0, 0, &out.status)) return false;
+        out.status_ok = true;
+    } else {
+        out.status_ok = ReadStatusWords(out.status);
+    }
+
+    out.cam_clock_ok = ReadBe32(CAM_CLOCK_ADDR, out.cam_clock);
+    out.pause_ts_ok = ReadBe32(CAM_PAUSE_TS_ADDR, out.pause_ts);
+
+    std::vector<uint8_t> lv_buf;
+    if (MemRead(LV_HOLD_ADDR, 2, lv_buf) && lv_buf.size() == 2) {
+        out.lv_hold_ok = true;
+        out.lv_hold_raw = Be16(lv_buf.data());
+    }
+    out.host_ms = NowMsImpl();
+    return out.cam_clock_ok || out.lv_hold_ok || out.status_ok;
 }
 
 bool D5100UsbHardware::Open(int gain) {
     if (is_open_) return true;
     last_error_.clear();
+    last_error_kind_ = HardwareError::None;
+    seq_known_ = false;
+    last_seq_ = 0;
 
     if (mock_mode_) {
         is_open_ = true;
@@ -559,9 +1188,34 @@ bool D5100UsbHardware::Open(int gain) {
         return true;
     }
 
+    if (external_io_) {
+        MboxStatus st{};
+        if (!ExecReliable(1, 1, GainToApgc(gain), &st)) return false;
+        resident_active_ = true;
+        is_open_ = true;
+        return true;
+    }
+
+#if defined(FRELIT_NO_LIBUSB)
+    last_error_ = "Built without libusb support (provide CameraIO or use mock mode)";
+    last_error_kind_ = HardwareError::Transport;
+    return false;
+#else
+#if defined(FRELIT_ANDROID)
+    {
+        static_assert(sizeof(kBundledPayload) == PAYLOAD_SIZE, "Bundled payload size mismatch");
+        payload_.assign(kBundledPayload, kBundledPayload + PAYLOAD_SIZE);
+        if (crc32(0, payload_.data(), payload_.size()) != 0x3CA90A1AUL) {
+            last_error_ = "D5100 payload version mismatch. Rebuild the driver and payload together.";
+            last_error_kind_ = HardwareError::Transport;
+            return false;
+        }
+    }
+#else
     std::string ppath = FindPayloadPath(payload_path_);
     if (ppath.empty()) {
         last_error_ = std::string("Cannot locate ") + PAYLOAD_NAME + " (set FRELIT_PAYLOAD or copy next to binary)";
+        last_error_kind_ = HardwareError::Transport;
         return false;
     }
     {
@@ -569,14 +1223,17 @@ bool D5100UsbHardware::Open(int gain) {
         payload_.assign(std::istreambuf_iterator<char>(ifs), std::istreambuf_iterator<char>());
         if (payload_.size() != PAYLOAD_SIZE) {
             last_error_ = "Invalid payload size (" + std::to_string(payload_.size()) + ") at " + ppath;
+            last_error_kind_ = HardwareError::Transport;
             return false;
         }
         // Guard against installing the older, same-sized payload without the timed hold commands.
         if (crc32(0, payload_.data(), payload_.size()) != 0x3CA90A1AUL) {
             last_error_ = "D5100 payload version mismatch. Rebuild the driver and payload together.";
+            last_error_kind_ = HardwareError::Transport;
             return false;
         }
     }
+#endif
 
     if (!UsbOpenDevice()) return false;
 
@@ -606,7 +1263,7 @@ bool D5100UsbHardware::Open(int gain) {
         if (orig_mode_.size() >= 2 && Le16(orig_mode_.data()) != 1) {
             if (!SetProp(0x500E, {1, 0})) { Close(); return false; }
             mode_changed_ = true;
-            SleepMs(300);
+            SleepMsImpl(300);
             if (!DeviceReady()) { Close(); return false; }
         }
         if (!GetProp(0x500D, orig_shutter_)) { Close(); return false; }
@@ -615,13 +1272,13 @@ bool D5100UsbHardware::Open(int gain) {
             PutLe32(s.data(), 1000U);
             if (!SetProp(0x500D, s)) { Close(); return false; }
             shutter_changed_ = true;
-            SleepMs(200);
+            SleepMsImpl(200);
             if (!DeviceReady()) { Close(); return false; }
         }
         if (!orig_media_.empty() && orig_media_[0] != 1) {
             if (!SetProp(0xD10B, {1})) { Close(); return false; }
             media_changed_ = true;
-            SleepMs(300);
+            SleepMsImpl(300);
             if (!DeviceReady()) { Close(); return false; }
         }
         if (lv_before.empty() || lv_before[0] != 1) {
@@ -633,7 +1290,7 @@ bool D5100UsbHardware::Open(int gain) {
             lv_started_ = true;
             if (!DeviceReady()) { Close(); return false; }
             for (int i = 0; i < 20; ++i) {
-                SleepMs(100);
+                SleepMsImpl(100);
                 std::vector<uint8_t> lv;
                 if (GetProp(0xD1A2, lv) && !lv.empty() && lv[0] == 1) break;
             }
@@ -641,11 +1298,11 @@ bool D5100UsbHardware::Open(int gain) {
         if (!SetProp(0xD1A3, {3})) { Close(); return false; }
         zoom_changed_ = true;
         if (!DeviceReady()) { Close(); return false; }
-        SleepMs(350);
+        SleepMsImpl(350);
         for (int i = 0; i < 10; ++i) {
             std::vector<uint8_t> jpeg;
             if (PtpReadData(0x9203, {}, jpeg)) break;
-            SleepMs(100);
+            SleepMsImpl(100);
         }
 
         if (!PtpNoData(0xFC01, {0U, 0U, 0U}, &rc) || (rc != 0x2001 && rc != 0x201E)) {
@@ -663,14 +1320,14 @@ bool D5100UsbHardware::Open(int gain) {
             return false;
         }
 
-        // Auto-recover if a previous session exited abnormally while resident MODE 0 was still active
+        // Auto-recover if a previous session exited abnormally while resident MODE 0 was still active.
         std::vector<uint8_t> act;
         if (MemRead(MBOX_ADDR + 0x10CU, 4, act) && act.size() >= 4 && Be32(act.data()) == 1U) {
             std::fprintf(stderr, "[frelit] Stale resident MODE 0 session detected; running CMD_CLEANUP auto-recovery...\n");
             MboxStatus cst;
-            if (ExecMbox(4, 0, 0, &cst)) {
+            if (ExecReliable(4, 0, 0, &cst)) {
                 lv_started_ = true;
-                SleepMs(350);
+                SleepMsImpl(350);
                 std::fprintf(stderr, "[frelit] Stale resident session recovered to MODE 1.\n");
             }
         }
@@ -691,7 +1348,7 @@ bool D5100UsbHardware::Open(int gain) {
         }
 
         MboxStatus st;
-        if (!ExecMbox(1, 1, GainToApgc(gain), &st)) {
+        if (!ExecReliable(1, 1, GainToApgc(gain), &st)) {
             Close();
             return false;
         }
@@ -702,9 +1359,11 @@ bool D5100UsbHardware::Open(int gain) {
         return true;
     } catch (...) {
         last_error_ = "Unexpected exception in D5100UsbHardware::Open";
+        last_error_kind_ = HardwareError::Transport;
         Close();
         return false;
     }
+#endif
 }
 
 void D5100UsbHardware::Close() {
@@ -712,10 +1371,19 @@ void D5100UsbHardware::Close() {
         is_open_ = false;
         return;
     }
-    if (usb_dev_) {
+    if (external_io_) {
+        if (resident_active_) {
+            MboxStatus st{};
+            ExecReliable(4, 0, 0, &st);
+            resident_active_ = false;
+        }
+        is_open_ = false;
+        return;
+    }
+    if (transport_) {
         if (resident_active_) {
             MboxStatus st;
-            if (ExecMbox(4, 0, 0, &st)) {
+            if (ExecReliable(4, 0, 0, &st)) {
                 resident_active_ = false;
                 std::fprintf(stderr, "[frelit] CMD_CLEANUP ok (MODE 1 + EI_SEL2 + 6700 + IRQs restored).\n");
             } else {
@@ -749,6 +1417,7 @@ void D5100UsbHardware::Close() {
     is_open_ = false;
 }
 
+#if !defined(FRELIT_ANDROID)
 void D5100UsbHardware::MakeMockFrame(int w, int h, double dur_sec, std::vector<uint16_t>& out) {
     out.assign(static_cast<size_t>(w) * static_cast<size_t>(h), 0);
     ++mock_seq_;
@@ -785,52 +1454,92 @@ void D5100UsbHardware::MakeMockFrame(int w, int h, double dur_sec, std::vector<u
         }
     }
 }
+#endif
 
 bool D5100UsbHardware::ReadMainFrame(int start_x, int start_y, int num_x, int num_y, int bin,
-                                     double mock_dur_sec, std::vector<uint16_t>& out) {
+                                     double mock_dur_sec, std::vector<uint16_t>& out,
+                                     const std::function<bool()>& abort) {
+    last_error_.clear();
+    last_error_kind_ = HardwareError::None;
     if (bin < 1 || bin > MAIN_MAX_BIN || start_x < 0 || start_x >= MAIN_WIDTH ||
         start_y < 0 || start_y >= MAIN_HEIGHT || num_x < 1 || num_y < 1 ||
         num_x > (MAIN_WIDTH - start_x) / bin || num_y > (MAIN_HEIGHT - start_y) / bin) {
         last_error_ = "Main readout window is outside the active image area";
+        last_error_kind_ = HardwareError::InvalidArgument;
+        return false;
+    }
+    if (abort && abort()) {
+        last_error_ = "Download cancelled";
+        last_error_kind_ = HardwareError::Cancelled;
         return false;
     }
     if (mock_mode_) {
+#if defined(FRELIT_ANDROID)
+        return false;
+#else
         MakeMockFrame(num_x, num_y, mock_dur_sec, out);
         return true;
+#endif
     }
-    std::vector<uint8_t> raw;
-    uint32_t addr = MAIN_BUF + static_cast<uint32_t>(MAIN_ROW0 + start_y) * RAW_STRIDE16;
-    if (!MemRead(addr, static_cast<uint32_t>(num_y * bin) * RAW_STRIDE16, raw)) return false;
 
+    const int raw_row_start = start_y;
+    const int raw_row_count = num_y * bin;
+    const uint32_t addr = MAIN_BUF + static_cast<uint32_t>(MAIN_ROW0 + raw_row_start) * RAW_STRIDE16;
+    const uint32_t len = static_cast<uint32_t>(raw_row_count) * RAW_STRIDE16;
+
+    std::vector<uint8_t> raw;
+    if (!MemRead(addr, len, raw, abort)) return false;
+    if (raw.size() < len) {
+        last_error_ = "Short Main RAW readout: " + std::to_string(raw.size()) + " < " + std::to_string(len);
+        last_error_kind_ = HardwareError::Transport;
+        return false;
+    }
+
+#if defined(FRELIT_ANDROID)
+    if (bin != 1) {
+        last_error_ = "Android readout requires 1x1 binning";
+        last_error_kind_ = HardwareError::InvalidArgument;
+        return false;
+    }
+    out.resize(static_cast<size_t>(num_x) * static_cast<size_t>(num_y));
+    if (!::frelit_unpack(raw.data(), raw.size(), static_cast<size_t>(start_x),
+                         static_cast<size_t>(num_x), static_cast<size_t>(num_y),
+                         out.data(), out.size())) {
+        last_error_ = "Pixel unpack failed";
+        last_error_kind_ = HardwareError::InvalidArgument;
+        return false;
+    }
+    return true;
+#else
     out.assign(static_cast<size_t>(num_x) * static_cast<size_t>(num_y), 0);
     if (bin == 1) {
         for (int y = 0; y < num_y; ++y) {
             const uint8_t* row = raw.data() + static_cast<size_t>(y) * RAW_STRIDE16;
             uint16_t* dst = out.data() + static_cast<size_t>(y) * num_x;
             for (int x = 0; x < num_x; ++x) {
-                int sx = MAIN_COL0 + start_x + x;
+                const int sx = MAIN_COL0 + start_x + x;
                 dst[x] = static_cast<uint16_t>(((row[2 * sx] << 8) | row[2 * sx + 1]) & 0x3FFF);
             }
         }
     } else {
+        const int area = bin * bin;
         for (int y = 0; y < num_y; ++y) {
             uint16_t* dst = out.data() + static_cast<size_t>(y) * num_x;
             for (int x = 0; x < num_x; ++x) {
                 int sum = 0;
-                int bx = MAIN_COL0 + start_x + x * bin;
-                int by = y * bin;
                 for (int dy = 0; dy < bin; ++dy) {
-                    const uint8_t* row = raw.data() + static_cast<size_t>(by + dy) * RAW_STRIDE16;
+                    const uint8_t* row = raw.data() + static_cast<size_t>(y * bin + dy) * RAW_STRIDE16;
                     for (int dx = 0; dx < bin; ++dx) {
-                        int sx = bx + dx;
+                        const int sx = MAIN_COL0 + start_x + x * bin + dx;
                         sum += ((row[2 * sx] << 8) | row[2 * sx + 1]) & 0x3FFF;
                     }
                 }
-                dst[x] = static_cast<uint16_t>(sum / (bin * bin));
+                dst[x] = static_cast<uint16_t>((sum + area / 2) / area);
             }
         }
     }
     return true;
+#endif
 }
 
 } // namespace frelit

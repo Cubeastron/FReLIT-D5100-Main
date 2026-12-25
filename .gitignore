@@ -2,6 +2,7 @@ __pycache__/
 *.pyc
 alpaca/bin/
 indi/d5100_libusb_test
+indi/test_d5100_state_machine
 indi/indi_frelit_d5100_main
 vcmos_d5100_main_raw14.bin
 vcmos_d5100_main_raw14.json

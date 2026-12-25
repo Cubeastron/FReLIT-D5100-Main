@@ -19,7 +19,7 @@ rustup toolchain install 1.95.0 --profile minimal --target aarch64-linux-android
 python android/build.py
 ```
 
-The build uses the tracked [firmware generator](../firmware/) and [PTP transport](../indi/d5100_ptp_usb.cpp). It checks the pinned transport hashes, payload SHA-256 and CRC32, and five JNI exports. Generated files stay under `android/build/`. Revalidate protocol changes before updating the pins.
+The build compiles the shared [PTP transport](../indi/d5100_ptp_usb.cpp) directly against `AndroidUsbTransport` (`-DFRELIT_ANDROID`) and the tracked [firmware generator](../firmware/), verifying the payload SHA-256 and CRC32 and all five JNI exports. Generated files stay under `android/build/`.
 
 ### Standalone AAR
 
@@ -42,7 +42,7 @@ fun takeFrame(manager: UsbManager, device: UsbDevice, cancel: AtomicBoolean): By
 }
 ```
 
-Allocate a new `AtomicBoolean(false)` per frame. To abort, call `cancel.set(true)` from another thread. Wait for capture to return before recycling the buffer or disconnecting. Short exposures and ongoing transfers may have to finish. For repeated captures keep one session open on a serial worker and call `heartbeat()` every four seconds when idle. On I/O failure discard the frame, close the session and let the camera recover before reopening.
+Allocate a new `AtomicBoolean(false)` per frame. To abort, call `cancel.set(true)` from another thread; cancellation works during long-exposure holds (waking within 20 ms) and between ~958 KB chunks during download. Wait for capture to return before recycling the buffer or disconnecting. For repeated captures keep one session open on a serial worker and call `heartbeat()` every four seconds when idle. Hold a partial `PowerManager.WakeLock` in the host app during long exposures so the CPU stays awake across keepalive intervals. Recoverable missed frames throw `D5100.MissedFrameException` without failing the session (short exposures already auto-retry up to 2 times in native code); only fatal transport errors poison the session and require closing and reopening.
 
 - Full frame is 4928 × 3264 RGGB14, right-aligned in little-endian 16-bit words, 32,169,984 bytes. Use 1×1 and even offsets and dimensions for subframes.
 - Request 232–3,600,000,000 µs and gain 0–300. Tests used gain 100. Use `effectiveUs()` for the quantized estimate. Timing lacks external calibration.
@@ -63,9 +63,12 @@ rustc --edition=2024 --test rust/lib.rs -o build/pixel-tests
 
 Run `./build/pixel-tests` (Windows `.\build\pixel-tests.exe`). Run the Kotlin tests in the Indigo host.
 
-On one D5100 the Indigo 1.3.0-r3 integration delivered three full-frame 30 s previews averaging 31.43 s including transfer. Two 30 s requests aborted around 5 s and one 60 s request aborted around 8 s with no additional frame delivered. A complete 60 s exposure, saving and sequences remain untested on Android.
+On an arm64 Android 13 phone (OPPO PEYM00) with Indigo `1.3.0-r4` (5 s sparse keepalive, `ExecReliable` retries, chunked download abort, and recoverable `MissedFrame` handling), live OTG verification passed:
+- Initial `100 ms` full-frame `4928 × 3264` RGGB14 preview at `0.7 fps` (`32,169,984 bytes`).
+- **Cancel-to-100 ms regression**: five consecutive long-exposure aborts (`30 s`, `60 s`, `600 s`, `300 s`, and `120 s` across a 5 s keepalive boundary) each followed immediately by `100 ms` preview, then 45 s of sustained full-frame `100 ms` preview at steady `0.7 fps` with zero stalls or session failures (resolving the earlier `cmd=8` session-poisoning issue).
+- Mid-transfer preview pause and resume, a complete `60 s` full-frame capture saved to the gallery, and clean disconnect (`D5100 USB released`).
 
-**Known issue** — After cancellation, 100 ms preview once stalled after four frames with `Mailbox did not acknowledge cmd=8` and a stale frame rate. After reconnecting and repeating cancellation, 21 frames arrived in 31 s. The cause remains unresolved. The standalone AAR was built and packaged in a consumer app. Hardware results refer to the Kotlin integration using the same native library.
+The standalone AAR and Indigo APK were built and verified with Rust (5/5, including `tests/shutter_golden.json`) and Kotlin (`FrelitCameraTest`, 7/7) unit tests.
 
 [PolyForm Noncommercial 1.0.0](../LICENSE) · Preserve `assets/THIRD_PARTY_FRELIT.txt` when distributing.
 

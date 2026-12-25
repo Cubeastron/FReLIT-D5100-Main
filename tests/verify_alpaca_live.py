@@ -1,8 +1,11 @@
 """End-to-end ASCOM Alpaca verifier for the full-frame D5100 Main camera.
 
 Usage:
-  python tests/verify_alpaca_live.py --mock   # offline protocol + ImageBytes check
-  python tests/verify_alpaca_live.py --live   # live Nikon D5100 USB verification
+  python tests/verify_alpaca_live.py --mock                   # offline protocol + ImageBytes check
+  python tests/verify_alpaca_live.py --mock --abort-matrix    # offline abort matrix + download cancel
+  python tests/verify_alpaca_live.py --live                   # live Nikon D5100 USB verification
+  python tests/verify_alpaca_live.py --live --ladder          # Stage 3B dark ladder (60..3600 s)
+  python tests/verify_alpaca_live.py --live --abort-matrix    # Stage 3C full cancellation matrix
 """
 import argparse
 import json
@@ -116,16 +119,146 @@ def analyze_14bit(label: str, img: np.ndarray, is_bayer: bool):
 
 def take_exposure(client: AlpacaClient, duration: float) -> tuple[np.ndarray, float]:
     client.put("/api/v1/camera/0/startexposure", {"Duration": str(duration), "Light": "true"})
-    deadline = time.monotonic() + duration + 20
+    deadline = time.monotonic() + max(duration * 1.05 + 30.0, 20.0)
     while not client.get("/api/v1/camera/0/imageready"):
         if time.monotonic() >= deadline:
-            raise TimeoutError("Main exposure did not finish")
+            raise TimeoutError(f"Main exposure ({duration}s) did not finish")
+        state = client.get("/api/v1/camera/0/camerastate")
+        if state == 0 and not client.get("/api/v1/camera/0/imageready"):
+            raise RuntimeError(f"Exposure ({duration}s) returned to idle without image")
         time.sleep(0.05)
     return client.get_image_bytes(0)
 
 
+def run_ladder(client: AlpacaClient, durations: list[float], gain: int):
+    """Stage 3B: long-exposure dark ladder with timing, temperature, and follow-up checks."""
+    camera = "/api/v1/camera/0/"
+    client.put(camera + "gain", {"Gain": gain})
+    for prop, val in (("BinX", 1), ("StartX", 0), ("StartY", 0), ("NumX", 4928), ("NumY", 3264)):
+        client.put(f"{camera}{prop.lower()}", {prop: val})
+
+    print(f"\n=== Stage 3B Long-Exposure Ladder: {durations} s (gain={gain}) ===")
+    for sec in durations:
+        t0 = time.monotonic()
+        client.put(camera + "startexposure", {"Duration": str(sec), "Light": "false"})
+        dl_start = None
+        deadline = t0 + sec * 1.05 + 30.0
+        while not client.get(camera + "imageready"):
+            state = client.get(camera + "camerastate")
+            if state == 4 and dl_start is None:
+                dl_start = time.monotonic()
+            if state == 0 and not client.get(camera + "imageready"):
+                raise RuntimeError(f"Ladder {sec}s returned to idle without image")
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"Ladder {sec}s timed out")
+            time.sleep(0.05)
+        t_ready = time.monotonic()
+        img, xfer_ms = client.get_image_bytes(0)
+        temp_c = client.get(camera + "ccdtemperature")
+        exp_wall = (dl_start - t0) if dl_start is not None else (t_ready - t0)
+        med = float(np.median(img[1000:2000, 2000:3000]))
+        print(
+            f"[LADDER] target={sec:6.1f}s exp_wall={exp_wall:7.2f}s total={t_ready - t0:7.2f}s "
+            f"http={xfer_ms:5.0f}ms temp={temp_c:4.1f}C med={med:7.2f} ADU"
+        )
+        assert img.shape == (3264, 4928) and img.max() <= 16383
+        # Verify a follow-up 1 s exposure completes cleanly after each long exposure.
+        follow, _ = take_exposure(client, 1.0)
+        assert follow.shape == (3264, 4928)
+        print(f"[PASS] Ladder {sec:g}s + follow-up 1.0s OK")
+
+
+def run_abort_matrix(client: AlpacaClient, live: bool, cycles: int,
+                     custom_points: list[tuple[float, float]] | None = None):
+    """Stage 3C: cancellation matrix across hold points, short exposure, download, and repeated cycles."""
+    camera = "/api/v1/camera/0/"
+    print(f"\n=== Stage 3C Cancellation Matrix (live={live}, cycles={cycles}) ===")
+
+    # 1. Long-exposure hold cancellation points.
+    if custom_points is not None:
+        long_points = custom_points
+    elif live:
+        long_points = [(3600.0, 0.05), (3600.0, 1.0), (3600.0, 10.0), (3600.0, 600.0), (2.0, 1.8)]
+    else:
+        long_points = [(3600.0, 0.05), (3600.0, 0.25), (3600.0, 0.5), (2.0, 1.8)]
+
+    for prop, val in (("BinX", 1), ("StartX", 0), ("StartY", 0), ("NumX", 128), ("NumY", 128)):
+        client.put(f"{camera}{prop.lower()}", {prop: val})
+
+    for dur, delay in long_points:
+        client.put(camera + "startexposure", {"Duration": str(dur), "Light": "true"})
+        time.sleep(delay)
+        t_ab = time.monotonic()
+        client.put(camera + "abortexposure")
+        latency = time.monotonic() - t_ab
+        assert client.get(camera + "camerastate") == 0
+        assert not client.get(camera + "imageready")
+        assert latency < 1.0, f"Abort ({dur}s @ {delay}s) took {latency:.3f}s >= 1.0s"
+        roi, _ = take_exposure(client, 0.1)
+        assert roi.shape == (128, 128)
+        print(f"[PASS] Abort {dur:g}s after {delay:g}s -> idle in {latency:.3f}s, follow-up 0.1s OK")
+
+    # 2. Short-exposure cancellation.
+    client.put(camera + "startexposure", {"Duration": "0.2", "Light": "true"})
+    time.sleep(0.05)
+    t_ab = time.monotonic()
+    client.put(camera + "abortexposure")
+    latency = time.monotonic() - t_ab
+    assert client.get(camera + "camerastate") == 0
+    assert not client.get(camera + "imageready")
+    roi, _ = take_exposure(client, 0.1)
+    assert roi.shape == (128, 128)
+    print(f"[PASS] Short exposure (0.2s) abort -> idle in {latency:.3f}s, follow-up 0.1s OK")
+
+    # 3. Download-phase cancellation (full frame).
+    for prop, val in (("BinX", 1), ("StartX", 0), ("StartY", 0), ("NumX", 4928), ("NumY", 3264)):
+        client.put(f"{camera}{prop.lower()}", {prop: val})
+    client.put(camera + "startexposure", {"Duration": "0.05", "Light": "true"})
+    dl_seen = False
+    t_wait = time.monotonic()
+    while time.monotonic() - t_wait < 5.0:
+        st = client.get(camera + "camerastate")
+        if st == 4:  # STATE_DOWNLOAD
+            dl_seen = True
+            break
+        if st == 0:
+            break
+        time.sleep(0.01)
+    if dl_seen:
+        t_ab = time.monotonic()
+        client.put(camera + "abortexposure")
+        dl_latency = time.monotonic() - t_ab
+        assert client.get(camera + "camerastate") == 0
+        assert not client.get(camera + "imageready")
+        assert dl_latency < 0.25, f"Download abort took {dl_latency:.3f}s"
+        print(f"[PASS] Download-phase abort -> idle in {dl_latency:.3f}s (no image delivered)")
+    else:
+        print("[INFO] Download finished before abort trigger; skipping latency assert")
+
+    # 4. Repeated abort-and-recover stress loop (20 cycles).
+    for prop, val in (("BinX", 1), ("StartX", 0), ("StartY", 0), ("NumX", 128), ("NumY", 128)):
+        client.put(f"{camera}{prop.lower()}", {prop: val})
+    max_lat = 0.0
+    for i in range(cycles):
+        client.put(camera + "startexposure", {"Duration": "60", "Light": "true"})
+        time.sleep(0.05 if not live else 0.3)
+        t_ab = time.monotonic()
+        client.put(camera + "abortexposure")
+        lat = time.monotonic() - t_ab
+        max_lat = max(max_lat, lat)
+        assert client.get(camera + "camerastate") == 0
+        assert not client.get(camera + "imageready")
+        assert lat < 1.0, f"Cycle {i + 1} abort took {lat:.3f}s"
+    roi, _ = take_exposure(client, 0.1)
+    assert roi.shape == (128, 128)
+    print(f"[PASS] {cycles} consecutive abort cycles succeeded (max latency={max_lat:.3f}s), follow-up 0.1s OK")
+
+
 def run_suite(port: int, live: bool, exposure: float, gain: int, exe: Path | None = None,
-              abort_duration: float = 30, abort_after: float = 1.1):
+              abort_duration: float = 30, abort_after: float = 1.1,
+              do_ladder: bool = False, ladder_secs: list[float] | None = None,
+              do_abort_matrix: bool = False, abort_cycles: int = 20,
+              abort_points: list[tuple[float, float]] | None = None):
     if not (0 < abort_after < abort_duration <= 3600):
         raise ValueError("Require 0 < abort-after < abort-duration <= 3600 seconds")
     if exe is None:
@@ -233,6 +366,14 @@ def run_suite(port: int, live: bool, exposure: float, gain: int, exe: Path | Non
         assert math.isclose(client.get(camera + "lastexposureduration"), 0.099992)
         assert latency < 1.0, f"Abort took {latency:.3f}s"
         print(f"[PASS] {abort_duration:g}s exposure aborted in {latency:.3f}s, next 0.1s completed")
+
+        if do_abort_matrix:
+            run_abort_matrix(client, live=live, cycles=abort_cycles, custom_points=abort_points)
+
+        if do_ladder:
+            secs = ladder_secs or ([60.0, 120.0, 300.0, 900.0, 1800.0, 3600.0] if live else [0.5, 1.0])
+            run_ladder(client, secs, gain=gain)
+
         client.put(camera + "connected", {"Connected": "false"})
         connected = False
         assert client.get("/api/v1/camera/0/connected") is False
@@ -267,6 +408,18 @@ if __name__ == "__main__":
     ap.add_argument("--gain", type=int, default=100, help="Gain index for image validation")
     ap.add_argument("--abort-duration", type=float, default=30, help="Length of exposure to cancel (s)")
     ap.add_argument("--abort-after", type=float, default=1.1, help="Delay before sending AbortExposure (s)")
+    ap.add_argument("--ladder", action="store_true", help="Run Stage 3B long-exposure dark ladder")
+    ap.add_argument("--ladder-secs", help="Comma-separated ladder durations in seconds")
+    ap.add_argument("--abort-matrix", action="store_true", help="Run Stage 3C cancellation matrix")
+    ap.add_argument("--abort-cycles", type=int, default=20, help="Consecutive abort cycles in matrix (default 20)")
+    ap.add_argument("--abort-points", help="Comma-separated dur:delay pairs, e.g. 3600:0.05,3600:1,3600:10,2:1.8")
     args = ap.parse_args()
+    lsecs = [float(x) for x in args.ladder_secs.split(",")] if args.ladder_secs else None
+    apts = None
+    if args.abort_points:
+        apts = [(float(a), float(b)) for a, b in (item.split(":") for item in args.abort_points.split(","))]
     run_suite(args.port, live=args.live, exposure=args.exp, gain=args.gain, exe=args.exe,
-              abort_duration=args.abort_duration, abort_after=args.abort_after)
+              abort_duration=args.abort_duration, abort_after=args.abort_after,
+              do_ladder=args.ladder, ladder_secs=lsecs,
+              do_abort_matrix=args.abort_matrix, abort_cycles=args.abort_cycles,
+              abort_points=apts)

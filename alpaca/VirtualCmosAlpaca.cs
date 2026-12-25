@@ -21,12 +21,15 @@ public static class VirtualCmosAlpaca {
     const string CommonGuid = "F0422A9C-5DC8-4440-B5BD-5DF28835658A";
     const string MtpGuid    = "4D545058-1A2E-4106-A357-771E0819FC56";
 
-    const uint PAYLOAD_ADDR = 0xCE7509A0U;
-    const uint PAYLOAD_SIZE = 0x700U;
-    const uint TRIGGER_ADDR = 0x8FF6DBACU;
-    const uint PARAM_BASE   = 0x8FECC1FCU;
-    const uint MAIN_BUF     = 0xE7CEC000U;
-    const uint MBOX_ADDR    = 0xEF560000U;
+    const uint PAYLOAD_ADDR      = 0xCE7509A0U;
+    const uint PAYLOAD_SIZE      = 0x700U;
+    const uint TRIGGER_ADDR      = 0x8FF6DBACU;
+    const uint PARAM_BASE        = 0x8FECC1FCU;
+    const uint MAIN_BUF          = 0xE7CEC000U;
+    const uint MBOX_ADDR         = 0xEF560000U;
+    const uint CAM_CLOCK_ADDR    = 0x68000914U;
+    const uint CAM_PAUSE_TS_ADDR = 0xCE751084U;
+    const uint LV_HOLD_ADDR      = 0x8F960E84U;
 
     const uint RAW_STRIDE16 = 4992U * 2U; // Full DMA row, big-endian uint16.
     // Match the stock D5100 image area in the full RAW buffer. Both origins preserve RGGB phase.
@@ -36,29 +39,47 @@ public static class VirtualCmosAlpaca {
     const int MAIN_HEIGHT = 3264;
 
     // One exposure spans SVR extra frame periods and FRAME_LINES - SHR lines.
-    const int LINE_US = 29;
+    // Calibration constants (synced with tools/shutter_timing.py).
+    const double LINE_US = 29.0;
+    const double T0_US = 0.0;
     const int FRAME_LINES = 3450;
     const int MIN_LINES = 8;
     const double MAX_SECONDS = 3600.0;
+
+    // Unified polling and reliability settings (Stage 0 verified: LV hold = 1 s/tick, 30000 s).
+    const int IDLE_HEARTBEAT_MS = 4000;
+    const int HOLD_KEEPALIVE_MS = 5000;
+    const int HOLD_FINAL_MS = 300;
+    const int MAX_MBOX_RETRIES = 3;
+    const int MAX_ARM_RETRIES = 2;
+    const int MAX_SHORT_MISSED_RETRIES = 2;
+
+    const uint ES_CONTINUOUS = 0x80000000U;
+    const uint ES_SYSTEM_REQUIRED = 0x00000001U;
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Auto, SetLastError = true)]
+    static extern uint SetThreadExecutionState(uint esFlags);
 
     static uint SensorWord(uint word) {
         return ((word & 255) << 8) | (word >> 8);
     }
 
     static uint ShutterPacket(double requested, out double seconds, out uint holdMs) {
-        if (!(requested >= 0 && requested <= MAX_SECONDS)) throw new ArgumentOutOfRangeException("requested");
-        int total = Math.Max(MIN_LINES, (int)Math.Floor(requested * 1e6 / LINE_US + 0.5));
+        if (double.IsNaN(requested) || double.IsInfinity(requested) || requested < 0 || requested > MAX_SECONDS)
+            throw new ArgumentOutOfRangeException("requested");
+        int total = Math.Max(MIN_LINES, (int)Math.Floor((requested * 1e6 - T0_US) / LINE_US + 0.5));
         // Keep the sensor part of a long exposure in the safe pause window.
-        // 1000 lines = 29 ms. The remainder always gives SVR=2, SHR=1..1000.
-        int blocks = requested < 0.4 ? 0 : (total - (3 * FRAME_LINES - 1) + 999) / 1000;
-        holdMs = (uint)(blocks * LINE_US);
+        // 1000 lines = 29 ms (at LINE_US=29). The remainder always gives SVR=2, SHR=1..1000.
+        int blocks = requested < 0.4 ? 0 : Math.Max(0, (total - (3 * FRAME_LINES - 1) + 999) / 1000);
+        holdMs = (uint)Math.Floor(blocks * LINE_US + 0.5);
         total -= blocks * 1000;
         int svr = total / FRAME_LINES;
         int fine = total % FRAME_LINES;
         // SHR=0 disables the shutter. Choose the nearer tested setting at wraps.
         if (fine < (MIN_LINES / 2)) { svr--; fine = FRAME_LINES - 1; }
         else if (fine < MIN_LINES) fine = MIN_LINES;
-        seconds = (blocks * 1000 + svr * FRAME_LINES + fine) * (double)LINE_US / 1e6;
+        double effLines = blocks * 1000.0 + svr * (double)FRAME_LINES + fine;
+        seconds = (effLines * LINE_US + T0_US) / 1e6;
         return (SensorWord((uint)svr) << 16) | SensorWord((uint)(FRAME_LINES - fine));
     }
 
@@ -78,6 +99,7 @@ public static class VirtualCmosAlpaca {
     static volatile bool g_running = true;
     static int g_serverTxId = 0;
     static bool g_mockMode = false;
+    static bool g_enableProbe = false;
     static int g_port = 11111;
     static string g_bindIp = "127.0.0.1";
     static string g_payloadPath = null;
@@ -130,7 +152,7 @@ public static class VirtualCmosAlpaca {
             Height = MAIN_HEIGHT;
             PixelUm = 4.78;
             MaxAdu = 16383;
-            MinExpSec = MIN_LINES * LINE_US / 1000000.0;
+            MinExpSec = (MIN_LINES * LINE_US + T0_US) / 1000000.0;
             MaxExpSec = MAX_SECONDS;
             Gain = 100;
             NumX = Width;
@@ -164,7 +186,32 @@ public static class VirtualCmosAlpaca {
     static uint GU(IPortableDeviceValues v, string g, uint id) { var k = K(g, id); uint n; v.GetUnsignedIntegerValue(ref k, out n); return n; }
     static string Sha256Hex(byte[] d) { using (var h = SHA256.Create()) return BitConverter.ToString(h.ComputeHash(d)).Replace("-", "").ToLowerInvariant(); }
     static uint Big32(byte[] b, int o) { return ((uint)b[o] << 24) | ((uint)b[o + 1] << 16) | ((uint)b[o + 2] << 8) | b[o + 3]; }
+    static ushort Big16(byte[] b, int o) { return (ushort)((b[o] << 8) | b[o + 1]); }
     static void PutBe32(byte[] b, int o, uint v) { b[o] = (byte)(v >> 24); b[o + 1] = (byte)(v >> 16); b[o + 2] = (byte)(v >> 8); b[o + 3] = (byte)v; }
+
+    enum HardwareError {
+        None = 0,
+        Cancelled,
+        MissedFrame,
+        ArmMissed,
+        Transport
+    }
+
+    class D5100Exception : Exception {
+        public readonly HardwareError Kind;
+        public readonly uint[] Status;
+        public D5100Exception(HardwareError kind, string message, uint[] status = null, Exception inner = null)
+            : base(message, inner) {
+            Kind = kind;
+            Status = status;
+        }
+    }
+
+    static string FormatStatus(uint[] st) {
+        if (st == null || st.Length < 8) return "status=unavailable";
+        return String.Format("state={0} seq={1} last_cmd={2} dt={3}ms irq53={4} irq31={5} therm=0x{6:X4} lv_rem={7}",
+            st[0], st[1], st[2], st[3], st[4], st[5], st[6], st[7]);
+    }
 
     static IPortableDeviceValues WpdCmd(IPortableDevice d, uint cmd, IPortableDeviceValues input) {
         var cat = K(CommonGuid, 1001); var guid = new Guid(MtpGuid); input.SetGuidValue(ref cat, ref guid);
@@ -234,14 +281,17 @@ public static class VirtualCmosAlpaca {
         } finally { var end = V(); S(end, MtpGuid, 1006, ctx); rc = GU(WpdCmd(d, 17, end), MtpGuid, 1003); }
         if (rc != 0x2001) throw new InvalidDataException(String.Format("WriteData 0x{0:X4} rc=0x{1:X4}", op, rc));
     }
-    static byte[] MemRead(IPortableDevice d, uint addr, uint len) {
+    static byte[] MemRead(IPortableDevice d, uint addr, uint len, Func<bool> abort = null) {
         var ms = new MemoryStream((int)len);
         uint off = 0;
         while (off < len) {
+            if (abort != null && abort()) throw new D5100Exception(HardwareError.Cancelled, "Download cancelled");
             uint chunk = Math.Min(96U * RAW_STRIDE16, len - off); // 958,464 B < 1 MiB
             var b = PtpReadData(d, 0xFE34, chunk + 64U, addr + off, chunk, 0);
+            if ((uint)b.Length != chunk) throw new InvalidDataException("Short D5100 block: " + b.Length + " != " + chunk);
             ms.Write(b, 0, b.Length); off += chunk;
         }
+        if (abort != null && abort()) throw new D5100Exception(HardwareError.Cancelled, "Download cancelled");
         return ms.ToArray();
     }
     static void MemWrite(IPortableDevice d, uint addr, byte[] data) { PtpWriteData(d, 0xFD31, data, unchecked(addr - PARAM_BASE), (uint)data.Length, 0); }
@@ -268,6 +318,7 @@ public static class VirtualCmosAlpaca {
     class D5100Hardware {
         public volatile bool IsOpen;
         public string LastError;
+        public uint[] LastStatus;
 
         Mutex mutex;
         bool mutexHeld;
@@ -277,6 +328,8 @@ public static class VirtualCmosAlpaca {
         byte[] origMedia, origMode, origShutter, origStaging;
         byte[] payload;
         string payloadSha;
+        bool seqKnown;
+        uint lastSeq;
 
         public D5100Hardware(string payloadPath) {
             if (!g_mockMode) {
@@ -288,53 +341,432 @@ public static class VirtualCmosAlpaca {
             }
         }
 
-        public uint[] ExecMbox(uint cmd, uint n, uint gApgc, uint mApgc) {
-            var mb = new byte[16];
-            PutBe32(mb, 0, cmd); PutBe32(mb, 4, n); PutBe32(mb, 8, gApgc); PutBe32(mb, 12, mApgc);
-            MemWrite(cam, MBOX_ADDR, mb);
-            var trig = new byte[4]; PutBe32(trig, 0, PAYLOAD_ADDR);
-            MemWrite(cam, TRIGGER_ADDR, trig);
+        uint[] ReadStatusWords() {
             var st = MemRead(cam, MBOX_ADDR + 0x20U, 32);
+            if (st.Length < 32) throw new InvalidDataException("Short mailbox status readback");
             var res = new uint[8];
             for (int i = 0; i < 8; i++) res[i] = Big32(st, 4 * i);
-            if (res[0] == 2U) throw new InvalidDataException("Mailbox ERR state=2 cmd=" + cmd);
-            double tempC = ThermToC(res[6]);
-            g_main.CcdTempC = tempC;
+            LastStatus = res;
+            g_main.CcdTempC = ThermToC(res[6]);
             return res;
         }
 
-        public void Integrate(uint packet, uint gain, double seconds, uint holdMs) {
-            uint arm = holdMs == 0 ? 7U : 9U;
-            var start = ExecMbox(arm, packet, gain, gain);
-            if (start[0] != 1 || start[2] != arm)
-                throw new InvalidDataException("D5100 did not arm the exposure");
-            long t0 = NowMs();
-            uint seq = start[1];
-            uint cmd = holdMs == 0 ? 8U : 10U;
-            bool cancelled = false;
-            while (true) {
-                cancelled |= g_main.AbortReq || !g_running || !g_wantHwOpen;
-                // The camera clock times the hold. A zero target resumes readout now.
-                uint target = cmd == 10 && !cancelled ? holdMs : 0;
-                var status = ExecMbox(cmd, target, 0, 0);
-                long elapsed = NowMs() - t0;
-                if (status[2] != cmd || status[1] != unchecked(++seq) || elapsed > seconds * 1020 + 5000)
-                    throw new InvalidDataException("Unexpected shutter response");
-                if (status[0] == 1) {
-                    if (!cancelled && elapsed + 100 < seconds * 980)
-                        throw new InvalidDataException("Frame arrived too early for the requested integration");
-                    return;
-                }
-                if (status[0] == 5 && target != 0) continue;
-                if (status[0] != 3)
-                    throw new InvalidDataException("D5100 exposure did not complete");
-                cmd = 8; // Already resumed. Never release twice.
+        bool TryReadBe32(uint addr, out uint val) {
+            val = 0;
+            try {
+                var b = MemRead(cam, addr, 4);
+                if (b.Length < 4) return false;
+                val = Big32(b, 0);
+                return true;
+            } catch {
+                return false;
             }
+        }
+
+        public uint[] ExecReliable(uint cmd, uint n, uint gApgc, uint mApgc) {
+            if (g_mockMode) {
+                uint[] ms = new uint[] { cmd == 4 ? 4U : 1U, ++lastSeq, cmd, 120U, 1U, 1U, 0x01E0U, 30000U };
+                seqKnown = true;
+                LastStatus = ms;
+                return ms;
+            }
+            if (!seqKnown) {
+                for (int i = 0; i < 3; i++) {
+                    try {
+                        var prev = ReadStatusWords();
+                        lastSeq = prev[1];
+                        seqKnown = true;
+                        break;
+                    } catch {
+                        Thread.Sleep(50);
+                    }
+                }
+            }
+            uint prevSeq = lastSeq;
+            uint expectedSeq = unchecked(prevSeq + 1U);
+
+            var mb = new byte[16];
+            PutBe32(mb, 0, cmd); PutBe32(mb, 4, n); PutBe32(mb, 8, gApgc); PutBe32(mb, 12, mApgc);
+            var trig = new byte[4];
+            PutBe32(trig, 0, PAYLOAD_ADDR);
+
+            int[] backoffs = { 50, 200, 500 };
+            bool triggerAttempted = false;
+            Exception lastTransportEx = null;
+
+            for (int attempt = 0; attempt <= MAX_MBOX_RETRIES; attempt++) {
+                uint[] res = null;
+                if (attempt > 0) {
+                    Thread.Sleep(backoffs[attempt - 1]);
+                    if (triggerAttempted && seqKnown) {
+                        // Non-idempotent trigger may already have executed: read status ONLY first.
+                        try {
+                            var probe = ReadStatusWords();
+                            if (probe[1] == expectedSeq && probe[2] == cmd) {
+                                res = probe;
+                            } else if (probe[1] == prevSeq) {
+                                triggerAttempted = false;
+                            } else {
+                                throw new D5100Exception(HardwareError.Transport,
+                                    String.Format("Mailbox seq desync after USB error (cmd={0} prev={1} expected={2}) [{3}]",
+                                        cmd, prevSeq, expectedSeq, FormatStatus(probe)), probe);
+                            }
+                        } catch (D5100Exception) {
+                            throw;
+                        } catch (Exception ex) {
+                            lastTransportEx = ex;
+                            continue;
+                        }
+                    }
+                }
+
+                if (res == null) {
+                    try {
+                        MemWrite(cam, MBOX_ADDR, mb);
+                    } catch (Exception ex) {
+                        lastTransportEx = ex;
+                        triggerAttempted = false;
+                        continue;
+                    }
+                    triggerAttempted = true;
+                    try {
+                        MemWrite(cam, TRIGGER_ADDR, trig);
+                        res = ReadStatusWords();
+                    } catch (Exception ex) {
+                        lastTransportEx = ex;
+                        continue;
+                    }
+                }
+
+                if (seqKnown && res[1] != expectedSeq) {
+                    throw new D5100Exception(HardwareError.Transport,
+                        String.Format("Unexpected mailbox seq for cmd={0} (expected={1}) [{2}]",
+                            cmd, expectedSeq, FormatStatus(res)), res);
+                }
+                lastSeq = res[1];
+                seqKnown = true;
+
+                if (res[2] != cmd) {
+                    throw new D5100Exception(HardwareError.Transport,
+                        String.Format("Mailbox command mismatch (wanted={0}) [{1}]", cmd, FormatStatus(res)), res);
+                }
+                if (res[0] == 2U) {
+                    HardwareError kind = cmd == 8U ? HardwareError.MissedFrame
+                                       : (cmd == 9U ? HardwareError.ArmMissed : HardwareError.Transport);
+                    throw new D5100Exception(kind,
+                        String.Format("Mailbox {0} on cmd={1} [{2}]", kind, cmd, FormatStatus(res)), res);
+                }
+                return res;
+            }
+
+            throw new D5100Exception(HardwareError.Transport,
+                String.Format("Mailbox transport failed after {0} retries (cmd={1}): {2} [last: {3}]",
+                    MAX_MBOX_RETRIES, cmd, lastTransportEx != null ? lastTransportEx.Message : "unknown",
+                    FormatStatus(LastStatus)), LastStatus, lastTransportEx);
+        }
+
+        public uint[] ExecMbox(uint cmd, uint n, uint gApgc, uint mApgc) {
+            return ExecReliable(cmd, n, gApgc, mApgc);
+        }
+
+        void DrainPendingFrame() {
+            long deadline = NowMs() + 20000;
+            while (true) {
+                try {
+                    var st = ExecReliable(8, 0, 0, 0);
+                    if (st[0] == 1U) return;
+                    if (st[0] != 3U) {
+                        throw new D5100Exception(HardwareError.Transport,
+                            "Unexpected state while draining frame [" + FormatStatus(st) + "]", st);
+                    }
+                } catch (D5100Exception ex) {
+                    if (ex.Kind == HardwareError.MissedFrame) {
+                        // cmd8 already ran restore_frame + enter_ps06 before returning state=2.
+                        return;
+                    }
+                    throw;
+                }
+                if (NowMs() > deadline) {
+                    throw new D5100Exception(HardwareError.Transport,
+                        "Timed out draining pending frame [" + FormatStatus(LastStatus) + "]", LastStatus);
+                }
+            }
+        }
+
+        static bool IsAborted() {
+            return g_main.AbortReq || !g_running || !g_wantHwOpen;
+        }
+
+        static bool WaitOrAbort(int ms) {
+            if (ms <= 0) return IsAborted();
+            if (IsAborted()) return true;
+            g_hwWake.WaitOne(ms);
+            return IsAborted();
+        }
+
+        public bool Integrate(uint packet, uint gain, double seconds, uint holdMs) {
+            if (IsAborted()) return false;
+
+            // ---- Short exposure (< 0.4 s): cmd7 + cmd8 with up to 2 MissedFrame retries ----
+            if (holdMs == 0) {
+                for (int shot = 0; shot <= MAX_SHORT_MISSED_RETRIES; shot++) {
+                    if (IsAborted()) return false;
+                    var start = ExecReliable(7, packet, gain, gain);
+                    if (start[0] != 1U) {
+                        throw new D5100Exception(HardwareError.Transport,
+                            "D5100 did not arm short exposure [" + FormatStatus(start) + "]", start);
+                    }
+                    long t0 = NowMs();
+                    bool cancelled = false;
+                    bool retryShot = false;
+                    while (true) {
+                        cancelled |= IsAborted();
+                        uint[] st;
+                        try {
+                            st = ExecReliable(8, 0, 0, 0);
+                        } catch (D5100Exception ex) {
+                            if (ex.Kind == HardwareError.MissedFrame) {
+                                if (cancelled) return false;
+                                if (shot < MAX_SHORT_MISSED_RETRIES) {
+                                    Log(String.Format("[main] Short exposure missed frame (attempt {0}/{1}), retrying: {2}",
+                                        shot + 1, MAX_SHORT_MISSED_RETRIES + 1, ex.Message));
+                                    retryShot = true;
+                                    break;
+                                }
+                                throw;
+                            }
+                            throw;
+                        }
+                        long elapsed = NowMs() - t0;
+                        if (st[0] == 1U) {
+                            if (cancelled) return false;
+                            if (elapsed + 100 < seconds * 980.0) {
+                                throw new D5100Exception(HardwareError.Transport,
+                                    "Frame arrived too early for the requested integration [" + FormatStatus(st) + "]", st);
+                            }
+                            return true;
+                        }
+                        if (st[0] != 3U) {
+                            throw new D5100Exception(HardwareError.Transport,
+                                "Unexpected short-exposure state [" + FormatStatus(st) + "]", st);
+                        }
+                        if (elapsed > seconds * 1020.0 + 5000.0) {
+                            throw new D5100Exception(HardwareError.Transport,
+                                "Short exposure timed out [" + FormatStatus(st) + "]", st);
+                        }
+                    }
+                    if (!retryShot) break;
+                }
+                return false;
+            }
+
+            // ---- Long exposure (>= 0.4 s): cmd9 + sparse cmd10 keepalive + final tight poll + cmd8 ----
+            long tArmStart = 0;
+            for (int armTry = 0; armTry <= MAX_ARM_RETRIES; armTry++) {
+                if (IsAborted()) return false;
+                tArmStart = NowMs();
+                try {
+                    var start = ExecReliable(9, packet, gain, gain);
+                    if (start[0] != 1U) {
+                        throw new D5100Exception(HardwareError.Transport,
+                            "D5100 did not arm long exposure [" + FormatStatus(start) + "]", start);
+                    }
+                    break;
+                } catch (D5100Exception ex) {
+                    if (ex.Kind == HardwareError.ArmMissed) {
+                        Log(String.Format("[main] cmd9 arm_missed (attempt {0}/{1}), draining via cmd8: {2}",
+                            armTry + 1, MAX_ARM_RETRIES + 1, ex.Message));
+                        DrainPendingFrame();
+                        if (IsAborted()) return false;
+                        if (armTry < MAX_ARM_RETRIES) continue;
+                        throw;
+                    }
+                    throw;
+                }
+            }
+
+            long hostPauseMs = NowMs();
+            long fallbackFinalMs = HOLD_FINAL_MS + (long)Math.Ceiling(holdMs * 0.002);
+            bool useCamClock = false;
+            uint camPauseTs = 0;
+            long finalMs = fallbackFinalMs;
+            long camLeftCacheMs = holdMs;
+            long camLeftSampleHostMs = hostPauseMs;
+
+            uint pauseTs, camNow0;
+            if (TryReadBe32(CAM_PAUSE_TS_ADDR, out pauseTs) && TryReadBe32(CAM_CLOCK_ADDR, out camNow0)) {
+                uint initElapsed = unchecked(camNow0 - pauseTs);
+                if (initElapsed < 5000U) {
+                    useCamClock = true;
+                    camPauseTs = pauseTs;
+                    finalMs = HOLD_FINAL_MS;
+                    camLeftCacheMs = (long)holdMs - initElapsed;
+                    camLeftSampleHostMs = NowMs();
+                }
+            }
+
+            Func<bool, long> sampleRemainingMs = (bool queryCam) => {
+                if (useCamClock && queryCam) {
+                    uint camNow;
+                    if (TryReadBe32(CAM_CLOCK_ADDR, out camNow)) {
+                        uint el = unchecked(camNow - camPauseTs);
+                        if (el <= holdMs + 60000U) {
+                            camLeftCacheMs = (long)holdMs - el;
+                            camLeftSampleHostMs = NowMs();
+                            return camLeftCacheMs;
+                        }
+                    }
+                    useCamClock = false;
+                    finalMs = fallbackFinalMs;
+                }
+                if (useCamClock) return camLeftCacheMs - (NowMs() - camLeftSampleHostMs);
+                return (long)holdMs - (NowMs() - hostPauseMs);
+            };
+
+            long lastCallMs = hostPauseMs;
+            bool inFinalPhase = false;
+            bool cancelledLong = false;
+            bool resumed = false;
+            long maxTotalMs = (long)(seconds * 1020.0 + 5000.0);
+
+            while (true) {
+                cancelledLong |= IsAborted();
+                if (cancelledLong) {
+                    try {
+                        var cst = ExecReliable(10, 0, 0, 0);
+                        if (cst[0] == 3U) {
+                            DrainPendingFrame();
+                        } else if (cst[0] != 1U) {
+                            throw new D5100Exception(HardwareError.Transport,
+                                "Unexpected state after cancel cmd=10(0) [" + FormatStatus(cst) + "]", cst);
+                        }
+                    } catch (D5100Exception ex) {
+                        if (ex.Kind != HardwareError.MissedFrame) throw;
+                    }
+                    return false;
+                }
+
+                if (NowMs() - tArmStart > maxTotalMs) {
+                    throw new D5100Exception(HardwareError.Transport,
+                        "Long exposure timed out during hold [" + FormatStatus(LastStatus) + "]", LastStatus);
+                }
+
+                long left = sampleRemainingMs(false);
+                if (left <= finalMs) inFinalPhase = true;
+
+                if (inFinalPhase || (NowMs() - lastCallMs >= HOLD_KEEPALIVE_MS)) {
+                    var st = ExecReliable(10, holdMs, 0, 0);
+                    lastCallMs = NowMs();
+                    if (st[0] == 1U) {
+                        if (IsAborted()) return false;
+                        long elapsed = NowMs() - tArmStart;
+                        if (elapsed + 100 < seconds * 980.0) {
+                            throw new D5100Exception(HardwareError.Transport,
+                                "Frame arrived too early for the requested integration [" + FormatStatus(st) + "]", st);
+                        }
+                        return true;
+                    }
+                    if (st[0] == 3U) {
+                        resumed = true;
+                        break;
+                    }
+                    if (st[0] != 5U) {
+                        throw new D5100Exception(HardwareError.Transport,
+                            "Unexpected hold state on cmd=10 [" + FormatStatus(st) + "]", st);
+                    }
+                    if (!inFinalPhase && sampleRemainingMs(true) <= finalMs) {
+                        inFinalPhase = true;
+                    }
+                    continue;
+                }
+
+                long untilFinal = Math.Max(0L, left - finalMs);
+                long untilKeepalive = Math.Max(0L, HOLD_KEEPALIVE_MS - (NowMs() - lastCallMs));
+                int sleepMs = (int)Math.Min(int.MaxValue, Math.Min(untilFinal, untilKeepalive));
+                if (sleepMs > 0 && WaitOrAbort(sleepMs)) {
+                    cancelledLong = true;
+                }
+            }
+
+            if (!resumed) return false;
+            while (true) {
+                cancelledLong |= IsAborted();
+                uint[] st;
+                try {
+                    st = ExecReliable(8, 0, 0, 0);
+                } catch (D5100Exception ex) {
+                    if (ex.Kind == HardwareError.MissedFrame && cancelledLong) return false;
+                    throw;
+                }
+                long elapsed = NowMs() - tArmStart;
+                if (st[0] == 1U) {
+                    if (cancelledLong) return false;
+                    if (elapsed + 100 < seconds * 980.0) {
+                        throw new D5100Exception(HardwareError.Transport,
+                            "Frame arrived too early for the requested integration [" + FormatStatus(st) + "]", st);
+                    }
+                    return true;
+                }
+                if (st[0] != 3U) {
+                    throw new D5100Exception(HardwareError.Transport,
+                        "Unexpected readout state on cmd=8 [" + FormatStatus(st) + "]", st);
+                }
+                if (elapsed > maxTotalMs) {
+                    throw new D5100Exception(HardwareError.Transport,
+                        "Long exposure timed out during readout [" + FormatStatus(st) + "]", st);
+                }
+            }
+        }
+
+        public Dictionary<string, object> ProbeClock(bool sendHeartbeat) {
+            var d = new Dictionary<string, object>();
+            d["host_ms"] = NowMs();
+            d["mock"] = g_mockMode;
+            if (!IsOpen) {
+                d["ok"] = false;
+                d["error"] = "Camera is not open";
+                return d;
+            }
+            if (g_mockMode) {
+                long now = NowMs();
+                d["ok"] = true;
+                d["cam_clock_ok"] = true;
+                d["cam_clock"] = (uint)now;
+                d["pause_ts_ok"] = true;
+                d["pause_ts"] = 0U;
+                d["lv_hold_ok"] = true;
+                d["lv_hold_raw"] = 29995;
+                d["status"] = LastStatus ?? new uint[] { 1, 0, 5, 1, 0, 0, 0x01E0, 30000 };
+                return d;
+            }
+            uint[] st = sendHeartbeat ? ExecReliable(5, 0, 0, 0) : ReadStatusWords();
+            uint camClock, pauseTs;
+            bool clkOk = TryReadBe32(CAM_CLOCK_ADDR, out camClock);
+            bool ptsOk = TryReadBe32(CAM_PAUSE_TS_ADDR, out pauseTs);
+            bool lvOk = false;
+            int lvRaw = 0;
+            try {
+                var lvb = MemRead(cam, LV_HOLD_ADDR, 2);
+                if (lvb.Length == 2) { lvRaw = Big16(lvb, 0); lvOk = true; }
+            } catch { }
+            d["host_ms"] = NowMs();
+            d["ok"] = clkOk || lvOk;
+            d["cam_clock_ok"] = clkOk;
+            d["cam_clock"] = camClock;
+            d["pause_ts_ok"] = ptsOk;
+            d["pause_ts"] = pauseTs;
+            d["lv_hold_ok"] = lvOk;
+            d["lv_hold_raw"] = lvRaw;
+            d["status"] = st;
+            d["status_text"] = FormatStatus(st);
+            return d;
         }
 
         public bool Open() {
             if (IsOpen) return true;
             LastError = null;
+            seqKnown = false;
+            lastSeq = 0;
             if (g_mockMode) {
                 IsOpen = true;
                 Log("[hw] Mock 14-bit D5100 session opened.");
@@ -450,12 +882,24 @@ public static class VirtualCmosAlpaca {
             IsOpen = false;
         }
 
-        public ushort[] ReadMainFrame(int startX, int startY, int numX, int numY, int bin) {
-            if (g_mockMode) return MakeMockFrame(numX, numY, g_main.LastDurationSec);
+        public ushort[] ReadMainFrame(int startX, int startY, int numX, int numY, int bin, Func<bool> abort = null) {
+            if (abort != null && abort()) throw new D5100Exception(HardwareError.Cancelled, "Download cancelled");
+            if (g_mockMode) {
+                if (numX == MAIN_WIDTH && numY == MAIN_HEIGHT) {
+                    // Brief chunked pacing in mock mode so download cancellation is testable.
+                    for (int c = 0; c < 10; c++) {
+                        if (abort != null && abort()) throw new D5100Exception(HardwareError.Cancelled, "Download cancelled");
+                        g_hwWake.WaitOne(15);
+                    }
+                }
+                return MakeMockFrame(numX, numY, g_main.LastDurationSec);
+            }
             int rawRowStart = startY * bin;
             int rawRowCount = numY * bin;
             if (rawRowStart + rawRowCount > MAIN_HEIGHT) rawRowCount = MAIN_HEIGHT - rawRowStart;
-            byte[] raw = MemRead(cam, MAIN_BUF + (uint)(MAIN_ROW0 + rawRowStart) * RAW_STRIDE16, (uint)rawRowCount * RAW_STRIDE16);
+            byte[] raw = MemRead(cam, MAIN_BUF + (uint)(MAIN_ROW0 + rawRowStart) * RAW_STRIDE16,
+                                 (uint)rawRowCount * RAW_STRIDE16, abort);
+            if (abort != null && abort()) throw new D5100Exception(HardwareError.Cancelled, "Download cancelled");
             var dst = new ushort[numX * numY];
             if (bin == 1) {
                 for (int y = 0; y < numY; y++) {
@@ -513,12 +957,36 @@ public static class VirtualCmosAlpaca {
         }
     }
 
+    class ProbeRequest {
+        public bool SendHeartbeat;
+        public Dictionary<string, object> Result;
+        public string Error;
+        public readonly ManualResetEventSlim Done = new ManualResetEventSlim(false);
+    }
+
     // ---- Background STA Hardware Scheduler ----
     static D5100Hardware g_hw;
     static readonly AutoResetEvent g_hwWake = new AutoResetEvent(false);
     static readonly ManualResetEventSlim g_hwConnDone = new ManualResetEventSlim(true);
+    static readonly object g_probeLock = new object();
+    static ProbeRequest g_probeReq = null;
     static volatile bool g_wantHwOpen = false;
     static volatile bool g_hwOpenResult = false;
+
+    static Dictionary<string, object> RunProbeOnSta(bool sendHeartbeat) {
+        var req = new ProbeRequest { SendHeartbeat = sendHeartbeat };
+        lock (g_probeLock) {
+            if (g_probeReq != null) return new Dictionary<string, object> { { "ok", false }, { "error", "Probe busy" } };
+            g_probeReq = req;
+        }
+        g_hwWake.Set();
+        if (!req.Done.Wait(10000)) {
+            lock (g_probeLock) { if (g_probeReq == req) g_probeReq = null; }
+            return new Dictionary<string, object> { { "ok", false }, { "error", "Probe timed out (camera busy)" } };
+        }
+        if (req.Error != null) return new Dictionary<string, object> { { "ok", false }, { "error", req.Error } };
+        return req.Result;
+    }
 
     // Only this STA thread accesses WPD. No heartbeat or second exposure can
     // interleave with the arm/poll sequence, including during shutdown.
@@ -537,6 +1005,21 @@ public static class VirtualCmosAlpaca {
                 g_hwConnDone.Set();
                 continue;
             }
+
+            ProbeRequest probe = null;
+            lock (g_probeLock) { probe = g_probeReq; g_probeReq = null; }
+            if (probe != null) {
+                try {
+                    probe.Result = g_hw.ProbeClock(probe.SendHeartbeat);
+                    if (probe.SendHeartbeat) lastHbMs = NowMs();
+                } catch (Exception ex) {
+                    probe.Error = ex.Message;
+                } finally {
+                    probe.Done.Set();
+                }
+                continue;
+            }
+
             if (!g_hw.IsOpen) { g_hwWake.WaitOne(50); continue; }
             try {
                 bool pending;
@@ -564,8 +1047,8 @@ public static class VirtualCmosAlpaca {
                     }
                 }
                 if (!pending) {
-                    if (!g_mockMode && NowMs() - lastHbMs >= 4000) {
-                        g_hw.ExecMbox(5, 0, 0, 0);
+                    if (!g_mockMode && !g_enableProbe && NowMs() - lastHbMs >= IDLE_HEARTBEAT_MS) {
+                        g_hw.ExecReliable(5, 0, 0, 0);
                         lastHbMs = NowMs();
                     }
                     g_hwWake.WaitOne(50);
@@ -574,17 +1057,36 @@ public static class VirtualCmosAlpaca {
 
                 Log(String.Format("[main] Exposure START dur={0:F6}s gain={1} SHR={2} SVR={3} hold={4}ms",
                     seconds, main.CaptureGain, SensorWord(packet & 65535), SensorWord(packet >> 16), holdMs));
-                if (g_mockMode) {
-                    while (g_running && g_wantHwOpen && !main.AbortReq && NowMs() < main.ExpEndMs)
-                        g_hwWake.WaitOne((int)Math.Max(1, Math.Min(50, main.ExpEndMs - NowMs())));
-                } else {
-                    g_hw.Integrate(packet, gain, seconds, holdMs);
-                }
                 ushort[] frame = null;
-                if (!main.AbortReq && g_running && g_wantHwOpen) {
-                    lock (main.Sync) { main.State = STATE_DOWNLOAD; }
-                    frame = g_hw.ReadMainFrame(main.CaptureStartX, main.CaptureStartY,
-                                               main.CaptureNumX, main.CaptureNumY, main.CaptureBin);
+                bool exposureCompleted = false;
+                SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
+                try {
+                    if (g_mockMode) {
+                        while (g_running && g_wantHwOpen && !main.AbortReq && NowMs() < main.ExpEndMs)
+                            g_hwWake.WaitOne((int)Math.Max(1, Math.Min(50, main.ExpEndMs - NowMs())));
+                        exposureCompleted = g_running && g_wantHwOpen && !main.AbortReq;
+                    } else {
+                        exposureCompleted = g_hw.Integrate(packet, gain, seconds, holdMs);
+                    }
+                    if (exposureCompleted && !main.AbortReq && g_running && g_wantHwOpen) {
+                        lock (main.Sync) { main.State = STATE_DOWNLOAD; }
+                        frame = g_hw.ReadMainFrame(main.CaptureStartX, main.CaptureStartY,
+                                                   main.CaptureNumX, main.CaptureNumY, main.CaptureBin,
+                                                   () => main.AbortReq || !g_running || !g_wantHwOpen);
+                    }
+                } catch (D5100Exception dex) {
+                    if (dex.Kind == HardwareError.Cancelled) {
+                        frame = null;
+                    } else if (dex.Kind == HardwareError.MissedFrame || dex.Kind == HardwareError.ArmMissed) {
+                        // Camera is cleanly idle; keep session connected instead of closing hardware.
+                        Log("[main] Recoverable exposure error (staying connected): " + dex.Message);
+                        g_hw.LastError = dex.Message;
+                        frame = null;
+                    } else {
+                        throw;
+                    }
+                } finally {
+                    SetThreadExecutionState(ES_CONTINUOUS);
                 }
                 lastHbMs = NowMs();
                 lock (main.Sync) {
@@ -599,7 +1101,7 @@ public static class VirtualCmosAlpaca {
                 }
                 Log(String.Format("[main] Exposure DONE {0}x{1} 14-bit", main.FrameW, main.FrameH));
             } catch (Exception e) {
-                Log("[hw] Loop error: " + e.Message);
+                Log("[hw] Fatal transport error: " + e.Message);
                 lock (main.Sync) {
                     main.ReqPending = main.ImageReady = main.Connected = false;
                     main.State = STATE_IDLE;
@@ -811,6 +1313,17 @@ public static class VirtualCmosAlpaca {
                             g_main.Name, g_main.Width, g_main.Height, g_main.MaxAdu, g_main.Connected,
                             g_mockMode ? "Mock" : "Live USB");
                         SendHttp(ns, 200, "text/html; charset=utf-8", Encoding.UTF8.GetBytes(html));
+                        return;
+                    }
+
+                    // ---- Stage 0 Read-Only Clock / LV Probe (enabled only with --enable-probe) ----
+                    if (g_enableProbe && method == "GET" && path == "/debug/probe") {
+                        string hbVal;
+                        bool sendHb = p.TryGetValue("heartbeat", out hbVal) &&
+                                      (hbVal.Equals("true", StringComparison.OrdinalIgnoreCase) || hbVal == "1");
+                        var result = RunProbeOnSta(sendHb);
+                        var js = new JavaScriptSerializer();
+                        SendHttp(ns, 200, "application/json", Encoding.UTF8.GetBytes(js.Serialize(result)));
                         return;
                     }
 
@@ -1057,14 +1570,76 @@ public static class VirtualCmosAlpaca {
         return JsonNoVal(cliTx, srvTx, ERR_NOT_IMPL, "Unsupported HTTP method");
     }
 
+    static int RunSelfTest(string goldenPath) {
+        if (!File.Exists(goldenPath)) {
+            Console.Error.WriteLine("Golden table not found: " + goldenPath);
+            return 1;
+        }
+        var js = new JavaScriptSerializer();
+        var root = (Dictionary<string, object>)js.DeserializeObject(File.ReadAllText(goldenPath));
+        var cases = (object[])root["cases"];
+        int checkedCount = 0;
+        foreach (object item in cases) {
+            var c = (Dictionary<string, object>)item;
+            double req = Convert.ToDouble(c["requested"], CultureInfo.InvariantCulture);
+            bool valid = Convert.ToBoolean(c["valid"], CultureInfo.InvariantCulture);
+            uint expPkt = Convert.ToUInt32(c["packet"], CultureInfo.InvariantCulture);
+            uint expHold = Convert.ToUInt32(c["hold_ms"], CultureInfo.InvariantCulture);
+            double expSec = Convert.ToDouble(c["seconds"], CultureInfo.InvariantCulture);
+
+            if (!valid) {
+                bool threw = false;
+                try {
+                    double sec; uint hold;
+                    ShutterPacket(req, out sec, out hold);
+                } catch (ArgumentOutOfRangeException) {
+                    threw = true;
+                }
+                if (!threw) {
+                    Console.Error.WriteLine("FAIL: expected ArgumentOutOfRangeException for req=" + req);
+                    return 1;
+                }
+            } else {
+                double sec; uint hold;
+                uint pkt = ShutterPacket(req, out sec, out hold);
+                if (pkt != expPkt || hold != expHold || Math.Abs(sec - expSec) > 1e-9) {
+                    Console.Error.WriteLine(String.Format(
+                        "FAIL req={0}: got (pkt=0x{1:X8} hold={2} sec={3:F9}) != exp (pkt=0x{4:X8} hold={5} sec={6:F9})",
+                        req, pkt, hold, sec, expPkt, expHold, expSec));
+                    return 1;
+                }
+            }
+            checkedCount++;
+        }
+        for (int ms = 400; ms <= 3600000; ms += 37) {
+            double sec; uint hold;
+            uint pkt = ShutterPacket(ms / 1000.0, out sec, out hold);
+            uint svr = SensorWord(pkt >> 16);
+            uint shr = SensorWord(pkt & 65535U);
+            if (svr != 2U || shr < 1U || shr > 1000U || Math.Abs(sec * 1000.0 - ms) > (LINE_US / 2000.0 + 0.001)) {
+                Console.Error.WriteLine("FAIL dense invariant at ms=" + ms);
+                return 1;
+            }
+        }
+        Console.WriteLine(String.Format("[PASS] C# ShutterPacket verified against {0} golden cases + dense sweep", checkedCount));
+        return 0;
+    }
+
     public static int Main(string[] args) {
         string exeDir = Path.GetDirectoryName(typeof(VirtualCmosAlpaca).Assembly.Location);
         g_payloadPath = Path.Combine(exeDir, "vcmos_d5100_main_raw14.bin");
         for (int i = 0; i < args.Length; i++) {
+            if (args[i] == "--selftest") {
+                string golden = (i + 1 < args.Length && !args[i + 1].StartsWith("--"))
+                    ? args[++i]
+                    : Path.GetFullPath(Path.Combine(exeDir, "..", "..", "tests", "shutter_golden.json"));
+                return RunSelfTest(golden);
+            }
             if (args[i] == "--port" && i + 1 < args.Length) int.TryParse(args[++i], out g_port);
             else if (args[i] == "--bind" && i + 1 < args.Length) g_bindIp = args[++i];
             else if (args[i] == "--payload" && i + 1 < args.Length) g_payloadPath = args[++i];
             else if (args[i] == "--mock") g_mockMode = true;
+            else if (args[i] == "--enable-probe") g_enableProbe = true;
         }
 
         if (!g_mockMode && !File.Exists(g_payloadPath)) {

@@ -16,22 +16,25 @@ class FrelitCameraTest {
         val count = AtomicInteger()
         var frame: FrameData? = null
         var fail = false
+        var missCount = AtomicInteger(0)
         var draining: CountDownLatch? = null
         val calls = AtomicInteger()
         val releases = AtomicInteger()
         override fun effectiveUs(requested: Long) = requested.toFloat()
         override fun heartbeat() {}
-        override fun capture(us: Long, gain: Int, cancelled: AtomicBoolean, roi: Roi, dst: ByteArray) {
+        override fun capture(us: Long, gain: Int, cancelled: AtomicBoolean, roi: Roi, dst: ByteArray): CaptureOutcome {
             calls.incrementAndGet()
             begin.countDown()
             if (us > 1_000_000) {
                 while (!cancelled.get()) Thread.sleep(5)
                 draining?.let { check(it.await(3, TimeUnit.SECONDS)) }
-                return
+                return CaptureOutcome.CANCELLED
             }
             Thread.sleep(90)
             check(!fail) { "USB detached" }
+            if (missCount.getAndDecrement() > 0) return CaptureOutcome.MISSED_FRAME
             check(dst.size == roi.width * roi.height * 2)
+            return if (cancelled.get()) CaptureOutcome.CANCELLED else CaptureOutcome.OK
         }
         override fun close() { releases.incrementAndGet(); closed.countDown() }
         override fun onFrame(frame: FrameData) {
@@ -62,6 +65,22 @@ class FrelitCameraTest {
         assertEquals(camera.scienceCaptureGeneration, fake.frame!!.captureGeneration)
         assertTrue(camera.isCaptureStopped)
     }
+
+    @Test fun missedFrameDoesNotPoisonSession() = exercise { camera, fake ->
+        fake.missCount.set(2)
+        camera.startCapture(fake)
+        assertTrue(fake.received.await(3, TimeUnit.SECONDS))
+        assertTrue(fake.calls.get() >= 3)
+        assertTrue(fake.count.get() >= 1)
+        camera.stopCapture()
+        for (n in 0..100) { if (camera.isCaptureStopped) break; Thread.sleep(5) }
+        assertTrue(camera.isCaptureStopped)
+        // Session must still accept a new capture run after recoverable missed frames.
+        camera.startSingleExposure(fake)
+        Thread.sleep(250)
+        assertTrue(fake.count.get() >= 2)
+    }
+
     @Test fun switchWhilePreviousCaptureDrains() = exercise { camera, fake ->
         val drain = CountDownLatch(1)
         fake.draining = drain

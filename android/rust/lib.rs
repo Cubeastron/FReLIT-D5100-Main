@@ -3,6 +3,12 @@ const STRIDE: usize = 9984;
 const WIDTH: usize = 4928;
 const HEIGHT: usize = 3264;
 
+// Calibration constants (synced with tools/shutter_timing.py)
+const LINE_US: f64 = 29.0;
+const T0_US: f64 = 0.0;
+const FRAME_LINES: u32 = 3450;
+const MIN_LINES: u32 = 8;
+
 fn unpack(rows: &[u8], x: usize, w: usize, h: usize, output: &mut [u16]) -> bool {
     if w == 0
         || h == 0
@@ -59,7 +65,7 @@ pub extern "C" fn frelit_temperature(value: u32) -> f64 {
     ((22.0 + (480.0 - f64::from(value)) * 33.0 / 233.0).clamp(-10.0, 80.0) * 10.0).round() / 10.0
 }
 
-/// FReLIT 1.3.0 uses 29 us lines, with a reserved gap at each frame boundary.
+/// Computes the D5100 rolling-shutter register packet and hold duration.
 #[unsafe(no_mangle)]
 pub extern "C" fn frelit_shutter(seconds: f64, actual: &mut f64, hold: &mut u32) -> u32 {
     *actual = 0.0;
@@ -67,32 +73,45 @@ pub extern "C" fn frelit_shutter(seconds: f64, actual: &mut f64, hold: &mut u32)
     if !(0.0..=3600.0).contains(&seconds) {
         return 0;
     }
-    const FRAME: u32 = 3450;
-    let lines = ((seconds * 1e6 / 29.0).round() as u32).max(8);
+    let raw_lines = ((seconds * 1e6 - T0_US) / LINE_US + 0.5).floor();
+    let lines = (raw_lines.max(f64::from(MIN_LINES))) as u32;
     let blocks = if seconds < 0.4 {
         0
     } else {
-        (lines - (3 * FRAME - 1)).div_ceil(1000)
+        lines.saturating_sub(3 * FRAME_LINES - 1).div_ceil(1000)
     };
     let short = lines - 1000 * blocks;
-    let mut frames = short / FRAME;
-    let fine = match short % FRAME {
+    let mut frames = short / FRAME_LINES;
+    let fine = match short % FRAME_LINES {
         0..=3 => {
             frames -= 1;
-            FRAME - 1
+            FRAME_LINES - 1
         }
-        4..=7 => 8,
+        4..=7 => MIN_LINES,
         n => n,
     };
-    *actual = f64::from(blocks * 1000 + frames * FRAME + fine) * 29.0 / 1e6;
-    *hold = blocks * 29;
+    let eff_lines = f64::from(blocks * 1000 + frames * FRAME_LINES + fine);
+    *actual = (eff_lines * LINE_US + T0_US) / 1e6;
+    *hold = (f64::from(blocks) * LINE_US + 0.5).floor() as u32;
     (u32::from((frames as u16).swap_bytes()) << 16)
-        | u32::from(((FRAME - fine) as u16).swap_bytes())
+        | u32::from(((FRAME_LINES - fine) as u16).swap_bytes())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    use std::path::Path;
+
+    fn extract_field<'a>(obj: &'a str, key: &str) -> Option<&'a str> {
+        let needle = format!("\"{key}\"");
+        let pos = obj.find(&needle)?;
+        let colon = obj[pos + needle.len()..].find(':')? + pos + needle.len() + 1;
+        let rest = obj[colon..].trim_start();
+        let end = rest.find([',', '}', '\r', '\n']).unwrap_or(rest.len());
+        Some(rest[..end].trim())
+    }
+
     #[test]
     fn stride_offset_and_mask() {
         let mut rows = vec![0; 2 * STRIDE];
@@ -105,6 +124,7 @@ mod tests {
         assert!(!unpack(&rows, WIDTH - 1, 2, 2, &mut dst));
         assert!(!unpack(&rows, 0, 2, 2, &mut dst[..3]));
     }
+
     #[test]
     fn full_field() {
         let mut rows = vec![0; STRIDE * HEIGHT];
@@ -114,27 +134,73 @@ mod tests {
         assert!(unpack(&rows, 0, WIDTH, HEIGHT, &mut dst));
         assert_eq!(dst.last(), Some(&0x27ef));
     }
+
     #[test]
-    fn shutter_boundaries() {
+    fn shutter_matches_golden_table() {
+        // Always check core boundary points even when built standalone outside FReLIT-D5100-Main.
         let (mut actual, mut hold) = (0.0, 0);
-        for (sec, us) in [
-            (0.0, 232),
-            (0.00025, 261),
-            (0.10005, 100021),
-            (0.100166, 100282),
+        for (sec, us, exp_hold) in [
+            (0.0, 232, 0),
+            (0.00025, 261, 0),
+            (0.10005, 100021, 0),
+            (0.100166, 100282, 0),
+            (0.3999, 399910, 0),
+            (0.4, 399997, 116),
+            (1.0, 1000007, 725),
+            (30.0, 30000007, 29725),
+            (3600.0, 3599999999, 3599712),
         ] {
             assert_ne!(frelit_shutter(sec, &mut actual, &mut hold), 0);
-            assert_eq!((actual * 1e6).round() as u32, us);
-            assert_eq!(hold, 0);
+            assert_eq!((actual * 1e6).round() as u64, us);
+            assert_eq!(hold, exp_hold);
         }
-        for sec in [0.4, 1.0, 30.0, 3600.0] {
-            assert_ne!(frelit_shutter(sec, &mut actual, &mut hold), 0);
-            assert!((actual - sec).abs() < 0.00025 && hold > 0);
+
+        let path = Path::new("../tests/shutter_golden.json");
+        if !path.is_file() {
+            return;
         }
+        let text = fs::read_to_string(path).expect("read ../tests/shutter_golden.json");
+        let cases_pos = text.find("\"cases\"").expect("cases array");
+        let mut slice = &text[cases_pos..];
+        let mut checked = 0usize;
+
+        while let Some(ob) = slice.find('{') {
+            let rest = &slice[ob..];
+            let cb = rest.find('}').expect("closing brace");
+            let obj = &rest[..=cb];
+            slice = &rest[cb + 1..];
+
+            let req: f64 = extract_field(obj, "requested").unwrap().parse().unwrap();
+            let valid = extract_field(obj, "valid").unwrap() == "true";
+            let exp_pkt: u32 = extract_field(obj, "packet").unwrap().parse().unwrap();
+            let exp_hold: u32 = extract_field(obj, "hold_ms").unwrap().parse().unwrap();
+            let exp_sec: f64 = extract_field(obj, "seconds").unwrap().parse().unwrap();
+
+            let (mut actual, mut hold) = (0.0, 0);
+            let pkt = frelit_shutter(req, &mut actual, &mut hold);
+            if !valid {
+                assert_eq!(pkt, 0, "expected invalid req={req}");
+            } else {
+                assert_eq!(pkt, exp_pkt, "packet mismatch for req={req}");
+                assert_eq!(hold, exp_hold, "hold_ms mismatch for req={req}");
+                assert!(
+                    (actual - exp_sec).abs() < 1e-9,
+                    "seconds mismatch for req={req}: got {actual} exp {exp_sec}"
+                );
+            }
+            checked += 1;
+        }
+        assert!(checked >= 34, "expected >= 34 golden cases, checked {checked}");
+    }
+
+    #[test]
+    fn shutter_nan_and_bounds() {
+        let (mut actual, mut hold) = (0.0, 0);
         for sec in [f64::NAN, -0.1, 3600.1] {
             assert_eq!(frelit_shutter(sec, &mut actual, &mut hold), 0);
         }
     }
+
     #[test]
     fn telemetry() {
         assert_eq!(

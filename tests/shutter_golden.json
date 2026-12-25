@@ -1,0 +1,337 @@
+{
+  "schema_version": 1,
+  "constants": {
+    "line_us": 29.0,
+    "t0_us": 0.0,
+    "frame_lines": 3450,
+    "min_lines": 8,
+    "hold_switch_seconds": 0.4,
+    "max_seconds": 3600.0
+  },
+  "cases": [
+    {
+      "requested": 0.0,
+      "valid": true,
+      "packet": 29197,
+      "svr": 0,
+      "shr": 3442,
+      "hold_ms": 0,
+      "seconds": 0.000232
+    },
+    {
+      "requested": 0.000232,
+      "valid": true,
+      "packet": 29197,
+      "svr": 0,
+      "shr": 3442,
+      "hold_ms": 0,
+      "seconds": 0.000232
+    },
+    {
+      "requested": 0.00025,
+      "valid": true,
+      "packet": 28941,
+      "svr": 0,
+      "shr": 3441,
+      "hold_ms": 0,
+      "seconds": 0.000261
+    },
+    {
+      "requested": 0.000261,
+      "valid": true,
+      "packet": 28941,
+      "svr": 0,
+      "shr": 3441,
+      "hold_ms": 0,
+      "seconds": 0.000261
+    },
+    {
+      "requested": 0.00029,
+      "valid": true,
+      "packet": 28685,
+      "svr": 0,
+      "shr": 3440,
+      "hold_ms": 0,
+      "seconds": 0.00029
+    },
+    {
+      "requested": 0.0005,
+      "valid": true,
+      "packet": 26893,
+      "svr": 0,
+      "shr": 3433,
+      "hold_ms": 0,
+      "seconds": 0.000493
+    },
+    {
+      "requested": 0.001,
+      "valid": true,
+      "packet": 22541,
+      "svr": 0,
+      "shr": 3416,
+      "hold_ms": 0,
+      "seconds": 0.000986
+    },
+    {
+      "requested": 0.09999,
+      "valid": true,
+      "packet": 512,
+      "svr": 0,
+      "shr": 2,
+      "hold_ms": 0,
+      "seconds": 0.099992
+    },
+    {
+      "requested": 0.1,
+      "valid": true,
+      "packet": 512,
+      "svr": 0,
+      "shr": 2,
+      "hold_ms": 0,
+      "seconds": 0.099992
+    },
+    {
+      "requested": 0.100021,
+      "valid": true,
+      "packet": 256,
+      "svr": 0,
+      "shr": 1,
+      "hold_ms": 0,
+      "seconds": 0.100021
+    },
+    {
+      "requested": 0.10005,
+      "valid": true,
+      "packet": 256,
+      "svr": 0,
+      "shr": 1,
+      "hold_ms": 0,
+      "seconds": 0.100021
+    },
+    {
+      "requested": 0.100108,
+      "valid": true,
+      "packet": 256,
+      "svr": 0,
+      "shr": 1,
+      "hold_ms": 0,
+      "seconds": 0.100021
+    },
+    {
+      "requested": 0.100137,
+      "valid": true,
+      "packet": 256,
+      "svr": 0,
+      "shr": 1,
+      "hold_ms": 0,
+      "seconds": 0.100021
+    },
+    {
+      "requested": 0.100166,
+      "valid": true,
+      "packet": 16806413,
+      "svr": 1,
+      "shr": 3442,
+      "hold_ms": 0,
+      "seconds": 0.100282
+    },
+    {
+      "requested": 0.100253,
+      "valid": true,
+      "packet": 16806413,
+      "svr": 1,
+      "shr": 3442,
+      "hold_ms": 0,
+      "seconds": 0.100282
+    },
+    {
+      "requested": 0.100282,
+      "valid": true,
+      "packet": 16806413,
+      "svr": 1,
+      "shr": 3442,
+      "hold_ms": 0,
+      "seconds": 0.100282
+    },
+    {
+      "requested": 0.101,
+      "valid": true,
+      "packet": 16800013,
+      "svr": 1,
+      "shr": 3417,
+      "hold_ms": 0,
+      "seconds": 0.101007
+    },
+    {
+      "requested": 0.15,
+      "valid": true,
+      "packet": 16826374,
+      "svr": 1,
+      "shr": 1728,
+      "hold_ms": 0,
+      "seconds": 0.149988
+    },
+    {
+      "requested": 0.2,
+      "valid": true,
+      "packet": 16777984,
+      "svr": 1,
+      "shr": 3,
+      "hold_ms": 0,
+      "seconds": 0.200013
+    },
+    {
+      "requested": 0.2001,
+      "valid": true,
+      "packet": 16777472,
+      "svr": 1,
+      "shr": 1,
+      "hold_ms": 0,
+      "seconds": 0.200071
+    },
+    {
+      "requested": 0.20022,
+      "valid": true,
+      "packet": 33583629,
+      "svr": 2,
+      "shr": 3442,
+      "hold_ms": 0,
+      "seconds": 0.200332
+    },
+    {
+      "requested": 0.3999,
+      "valid": true,
+      "packet": 50334208,
+      "svr": 3,
+      "shr": 10,
+      "hold_ms": 0,
+      "seconds": 0.39991
+    },
+    {
+      "requested": 0.39999,
+      "valid": true,
+      "packet": 50333440,
+      "svr": 3,
+      "shr": 7,
+      "hold_ms": 0,
+      "seconds": 0.399997
+    },
+    {
+      "requested": 0.4,
+      "valid": true,
+      "packet": 33565954,
+      "svr": 2,
+      "shr": 557,
+      "hold_ms": 116,
+      "seconds": 0.399997
+    },
+    {
+      "requested": 0.40001,
+      "valid": true,
+      "packet": 33565954,
+      "svr": 2,
+      "shr": 557,
+      "hold_ms": 116,
+      "seconds": 0.399997
+    },
+    {
+      "requested": 0.5,
+      "valid": true,
+      "packet": 33582336,
+      "svr": 2,
+      "shr": 109,
+      "hold_ms": 203,
+      "seconds": 0.499989
+    },
+    {
+      "requested": 1.0,
+      "valid": true,
+      "packet": 33579779,
+      "svr": 2,
+      "shr": 867,
+      "hold_ms": 725,
+      "seconds": 1.000007
+    },
+    {
+      "requested": 5.0,
+      "valid": true,
+      "packet": 33597443,
+      "svr": 2,
+      "shr": 936,
+      "hold_ms": 4727,
+      "seconds": 5.000006
+    },
+    {
+      "requested": 30.0,
+      "valid": true,
+      "packet": 33579779,
+      "svr": 2,
+      "shr": 867,
+      "hold_ms": 29725,
+      "seconds": 30.000007
+    },
+    {
+      "requested": 60.0,
+      "valid": true,
+      "packet": 33587201,
+      "svr": 2,
+      "shr": 384,
+      "hold_ms": 59711,
+      "seconds": 60.000014
+    },
+    {
+      "requested": 300.0,
+      "valid": true,
+      "packet": 33556994,
+      "svr": 2,
+      "shr": 522,
+      "hold_ms": 299715,
+      "seconds": 300.000012
+    },
+    {
+      "requested": 900.0,
+      "valid": true,
+      "packet": 33579779,
+      "svr": 2,
+      "shr": 867,
+      "hold_ms": 899725,
+      "seconds": 900.000007
+    },
+    {
+      "requested": 1800.0,
+      "valid": true,
+      "packet": 33587201,
+      "svr": 2,
+      "shr": 384,
+      "hold_ms": 1799711,
+      "seconds": 1800.000014
+    },
+    {
+      "requested": 3600.0,
+      "valid": true,
+      "packet": 33596161,
+      "svr": 2,
+      "shr": 419,
+      "hold_ms": 3599712,
+      "seconds": 3599.999999
+    },
+    {
+      "requested": -0.001,
+      "valid": false,
+      "packet": 0,
+      "svr": 0,
+      "shr": 0,
+      "hold_ms": 0,
+      "seconds": 0.0
+    },
+    {
+      "requested": 3600.1,
+      "valid": false,
+      "packet": 0,
+      "svr": 0,
+      "shr": 0,
+      "hold_ms": 0,
+      "seconds": 0.0
+    }
+  ]
+}

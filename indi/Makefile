@@ -10,10 +10,17 @@ INDI_LIBS := -L$(INDI_PREFIX)/lib -Wl,-rpath,$(INDI_PREFIX)/lib -lindidriver -lc
 
 MAIN_PAYLOAD := vcmos_d5100_main_raw14.bin
 
-.PHONY: all main install install-main clean
+.PHONY: all main test install install-main clean
 all: main d5100_libusb_test
 
 main: indi_frelit_d5100_main $(MAIN_PAYLOAD)
+
+test: test_d5100_state_machine d5100_libusb_test
+	./test_d5100_state_machine ../tests/shutter_golden.json
+	./d5100_libusb_test --selftest ../tests/shutter_golden.json
+
+test_d5100_state_machine: ../tests/test_d5100_state_machine.cpp d5100_ptp_usb.cpp d5100_ptp_usb.h
+	$(CXX) $(CXXFLAGS) -DFRELIT_NO_LIBUSB -I. -o $@ ../tests/test_d5100_state_machine.cpp d5100_ptp_usb.cpp
 
 d5100_libusb_test: d5100_libusb_test.cpp d5100_ptp_usb.cpp d5100_ptp_usb.h
 	$(CXX) $(CXXFLAGS) $(USB_CFLAGS) -o $@ d5100_libusb_test.cpp d5100_ptp_usb.cpp $(USB_LIBS) -lz
@@ -32,4 +39,4 @@ install-main: main
 	install -D -m 0644 indi_frelit_d5100_main.xml $(DESTDIR)$(INDI_PREFIX)/share/indi/indi_frelit_d5100_main.xml
 
 clean:
-	rm -f d5100_libusb_test indi_frelit_d5100_main $(MAIN_PAYLOAD) $(MAIN_PAYLOAD:.bin=.json)
+	rm -f d5100_libusb_test test_d5100_state_machine indi_frelit_d5100_main $(MAIN_PAYLOAD) $(MAIN_PAYLOAD:.bin=.json)

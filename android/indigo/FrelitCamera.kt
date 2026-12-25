@@ -10,14 +10,24 @@ import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
+internal enum class CaptureOutcome {
+    OK,
+    CANCELLED,
+    MISSED_FRAME,
+}
+
 internal interface FrelitSession {
     fun effectiveUs(requested: Long): Float
     fun heartbeat()
-    fun capture(us: Long, gain: Int, cancelled: AtomicBoolean, roi: Roi, dst: ByteArray)
+    fun capture(us: Long, gain: Int, cancelled: AtomicBoolean, roi: Roi, dst: ByteArray): CaptureOutcome
     fun close()
 }
 
-/** Only the camera worker touches the USB session. A pending integration never blocks STOP. */
+/**
+ * Only the camera worker touches the USB session. A pending integration never blocks STOP.
+ * Host apps should hold a partial PowerManager.WakeLock during long exposures so the CPU
+ * does not sleep across keepalive intervals.
+ */
 internal class FrelitCamera(
     private val session: FrelitSession, serial: String
 ) : Camera, CameraSingleExposureCapable {
@@ -113,12 +123,27 @@ internal class FrelitCamera(
     private fun deliver(id: Long, settings: Settings, flag: AtomicBoolean) = perform(id, settings) {
         val r = settings.roi
         val bytes = pool.acquire(r.width * r.height * 2)
+        val outcome: CaptureOutcome
         try {
-            session.capture(settings.us, settings.gain, flag, r, bytes)
-            val cb = synchronized(this) { if (valid(id, settings)) callback else null }
-            if (cb == null) { pool.release(bytes); return@perform }
-            cb.onFrame(FrameData(bytes, r.width, r.height, currentPixelFormat, ++frameId,
-                System.currentTimeMillis(), captureGeneration = id))
+            outcome = session.capture(settings.us, settings.gain, flag, r, bytes)
+            when (outcome) {
+                CaptureOutcome.CANCELLED -> {
+                    pool.release(bytes)
+                    return@perform
+                }
+                CaptureOutcome.MISSED_FRAME -> {
+                    // Camera is cleanly idle; record diagnostic without poisoning the session.
+                    pool.release(bytes)
+                    lastCaptureError = "D5100: missed frame (recoverable)"
+                }
+                CaptureOutcome.OK -> {
+                    lastCaptureError = null
+                    val cb = synchronized(this) { if (valid(id, settings)) callback else null }
+                    if (cb == null) { pool.release(bytes); return@perform }
+                    cb.onFrame(FrameData(bytes, r.width, r.height, currentPixelFormat, ++frameId,
+                        System.currentTimeMillis(), captureGeneration = id))
+                }
+            }
         } catch (e: Throwable) {
             pool.release(bytes)
             throw e

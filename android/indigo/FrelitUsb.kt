@@ -8,11 +8,15 @@ import com.indigo.mobileobservatory.camera.dslr.DslrUsb
 import java.util.concurrent.atomic.AtomicBoolean
 
 internal object FrelitNative {
+    const val CAPTURE_OK = 0
+    const val CAPTURE_CANCELLED = 1
+    const val CAPTURE_MISSED_FRAME = 2
+
     init { System.loadLibrary("frelit_d5100") }
     external fun open(fd: Int, input: Int, output: Int, inPacket: Int, outPacket: Int, gain: Int)
     external fun effectiveUs(us: Long): Float
     external fun heartbeat()
-    external fun capture(us: Long, gain: Int, cancelled: AtomicBoolean, x: Int, y: Int, w: Int, h: Int, dst: ByteArray)
+    external fun capture(us: Long, gain: Int, cancelled: AtomicBoolean, x: Int, y: Int, w: Int, h: Int, dst: ByteArray): Int
     external fun close()
 }
 
@@ -50,13 +54,18 @@ internal object FrelitUsb {
                     private var first = true
                     override fun heartbeat() = FrelitNative.heartbeat()
                     override fun effectiveUs(requested: Long) = FrelitNative.effectiveUs(requested)
-                    override fun capture(us: Long, gain: Int, cancelled: AtomicBoolean, roi: Roi, dst: ByteArray) {
-                        FrelitNative.capture(us, gain, cancelled, roi.x, roi.y, roi.width, roi.height, dst)
-                        if (cancelled.get()) return
+                    override fun capture(us: Long, gain: Int, cancelled: AtomicBoolean, roi: Roi, dst: ByteArray): CaptureOutcome {
+                        val rc = FrelitNative.capture(us, gain, cancelled, roi.x, roi.y, roi.width, roi.height, dst)
+                        if (rc == FrelitNative.CAPTURE_CANCELLED || cancelled.get()) return CaptureOutcome.CANCELLED
+                        if (rc == FrelitNative.CAPTURE_MISSED_FRAME) {
+                            Log.w("FReLIT", "Recoverable missed frame: exposureUs=$us gain=$gain $roi (session intact)")
+                            return CaptureOutcome.MISSED_FRAME
+                        }
                         if (first) {
                             Log.i("FReLIT", "First D5100 frame: exposureUs=$us gain=$gain $roi, ${dst.size} bytes")
                             first = false
                         }
+                        return CaptureOutcome.OK
                     }
                     override fun close() {
                         try {

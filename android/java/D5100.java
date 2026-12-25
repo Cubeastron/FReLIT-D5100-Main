@@ -12,7 +12,11 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * One authorized USB Host camera. Use a single background worker for all calls.
- * Another thread may set the per-exposure cancellation flag at any time.
+ * Another thread may set the per-exposure cancellation flag at any time, including
+ * during frame download.
+ *
+ * <p>Host apps performing long exposures should hold a partial {@code PowerManager.WakeLock}
+ * for the duration of the capture so the CPU does not sleep across keepalive intervals.
  */
 public final class D5100 implements Closeable {
     public static final int WIDTH = 4928, HEIGHT = 3264;
@@ -22,6 +26,14 @@ public final class D5100 implements Closeable {
     private final UsbInterface ptp;
     private boolean closed;
     private boolean failed;
+
+    /**
+     * Recoverable frame drop (e.g. sensor readout deadline missed). The camera has
+     * already returned to clean PS06 idle; the session remains usable without reopening.
+     */
+    public static final class MissedFrameException extends IOException {
+        public MissedFrameException(String message) { super(message); }
+    }
 
     private D5100(FrelitNative driver, UsbDeviceConnection connection, UsbInterface ptp) {
         this.driver = driver;
@@ -114,7 +126,8 @@ public final class D5100 implements Closeable {
 
     /**
      * Fills dst with right-aligned RGGB14 in little-endian 16-bit words.
-     * False means cancelled. Discard dst on cancellation or exception.
+     * False means cancelled (during exposure or download). Discard dst on cancellation or exception.
+     * Throws {@link MissedFrameException} on a recoverable missed frame without failing the session.
      * Allocate a fresh flag per request and never reset it during a capture.
      */
     public synchronized boolean capture(long us, int gain, AtomicBoolean cancel,
@@ -128,8 +141,14 @@ public final class D5100 implements Closeable {
             throw new IllegalArgumentException("Invalid gain, cancellation flag, Bayer ROI or buffer");
         if (cancel.get()) return false;
         try {
-            driver.capture(us, gain, cancel, x, y, w, h, dst);
+            int outcome = driver.capture(us, gain, cancel, x, y, w, h, dst);
+            if (outcome == FrelitNative.CAPTURE_CANCELLED) return false;
+            if (outcome == FrelitNative.CAPTURE_MISSED_FRAME) {
+                throw new MissedFrameException("D5100 missed frame (camera idle, session intact)");
+            }
             return !cancel.get();
+        } catch (MissedFrameException e) {
+            throw e;
         } catch (IOException e) {
             failed = true;
             throw e;

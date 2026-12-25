@@ -27,7 +27,7 @@ The programmed estimate is `((SVR + 1) × 3450 − SHR) × 29 µs + hold_ms × 1
 
 For requests of 0.4 s or longer, the drivers move whole blocks of 1000 lines (29 ms) into an interruptible delay. The remainder uses SVR=2 and SHR=1–1000. Command 9 pauses readout via PS06 about 170 ms after DMA setup, with IRQ31 advanced by exactly one. All active rows must have begun integrating before the pause. Do not widen this SHR range without checking the last rows. At SHR=3442 a 170 ms pause point left the bottom underexposed in a prototype.
 
-Command 10 uses the elapsed time since the pause on the camera's millisecond clock. The host polls until the deadline or sends zero to resume early. Each call checks the deadline for up to 45 scheduler delays before returning a pending status. A delayed USB poll can extend the hold. There is one integration and one image. Timing is approximate, particularly around scheduler ticks.
+Command 10 uses the elapsed time since the pause on the camera's millisecond clock (`0x68000914`, pause timestamp at `RESULT+40 = 0xCE751084`). Hardware probing over 75 s across a 16-bit rollover (`0x000FFF5D -> 0x00100340`) confirmed `0x68000914` is a monotonic 32-bit millisecond counter (`-66.68 ppm` vs host) and `0x8F960E84` decrements at 1 tick/s from 30,000 (~8.33 h). During extended holds, all three host drivers poll sparsely every 5 s (`HOLD_KEEPALIVE_MS = 5000`), calculate remaining time from the camera clock (falling back to host clock with a widened `300 ms + 0.2% × hold` final window if unreadable), and switch to tight polling only in the final 300 ms. Mailbox commands run through `ExecReliable` (up to 3 retries with 50/200/500 ms backoff and `clear_halt`, verifying status `seq`/`last_cmd` before any re-trigger), classify `MissedFrame` / `ArmMissed` separately from fatal transport errors, and support chunk-level cancellation during `MAIN_BUF` download. There is one integration and one image. Timing is approximate until externally calibrated via `tools/calibrate_shutter.py`.
 
 | Request (s) | SVR | SHR | Hold (ms) | Estimated duration (s) |
 | --- | --- | --- | --- | --- |
@@ -52,13 +52,14 @@ A 30 s exposure at gain 100 produced a full 4928 × 3264 image in 31.91 s includ
 
 Each abort was followed immediately by a successful 1 s full-frame capture. An additional 30 s abort after 1.1 s returned to idle in 0.480 s and was followed by a 0.1 s subframe. These results exclude client UI delay. Abort discards the image. A short exposure or download already underway drains before idle. Allow cleanup to finish before removing power or USB.
 
-In a separate gain-0 sweep the camera was set to 300 s. An abort after 5.5 s returned to idle in 0.477 s. The next 1 s, 60 s and 1 s full-frame captures all completed. The 60 s frame took 61.857 s including download, with central green medians of 407 and 406 ADU. The 300 s setting was tested for cancellation only.
+In a separate gain-0 sweep with the 5 s sparse keepalive and chunk-cancellable readout, a 60 s and 120 s full-frame ladder completed cleanly with identical 0.54 s arm/readout overhead (`60.54 s` / `120.54 s` excluding 1.15 s download, followed by 1 s full-frame captures). The live cancellation matrix passed across 3600 s aborts at 0.05 s (`0.760 s`), 1 s (`0.447 s`), 10 s (`0.445 s`), a 2 s exposure aborted 0.2 s before deadline (`0.516 s`), a 0.2 s short-exposure abort (`0.655 s`), a full-frame download-phase abort (`0.019 s`, no image delivered), and 20 consecutive abort cycles (max `0.512 s`).
 
-To repeat the Windows protocol check, first build the matching server or pass the extracted executable via `--exe`. Close other camera clients. This test takes a full frame, checks subframes, cancels the specified exposure, then verifies a new 0.1 s subframe. Use the mock mode to check the script without a camera.
+To repeat the Windows protocol check, first build the matching server or pass the extracted executable via `--exe`. Close other camera clients. This test takes a full frame, checks subframes, cancels the specified exposure, then verifies a new 0.1 s subframe. Add `--abort-matrix` and `--ladder` for extended verification, or run `tools/probe_clock.py` for Stage 0 clock diagnostics. Use `--mock` to check without a camera.
 
 ~~~powershell
-python tests/verify_alpaca_live.py --mock --exp 0.5 --abort-duration 300 --abort-after 5.5
-python tests/verify_alpaca_live.py --live --exp 1 --gain 0 --abort-duration 300 --abort-after 5.5
+python tests/verify_alpaca_live.py --mock --exp 0.5 --abort-duration 300 --abort-after 5.5 --abort-matrix
+python tests/verify_alpaca_live.py --live --exp 1 --gain 0 --abort-duration 300 --abort-after 2.0 --abort-matrix
+python tools/probe_clock.py --auto-server --duration 75
 ~~~
 
 ### RDK X5 and Ekos in 1.3
@@ -75,7 +76,7 @@ On RDK X5 (ARM64, host INDI 2.2.1, KStars 3.8.5 Flatpak), the local Ekos profile
 
 All three files contained 4928 × 3264 pixels with `BITPIX=16` and `BAYERPAT=RGGB`. The 29 µs line interval rounds the 250 µs request to nine lines. Ekos logged the request as `0.000` s at three decimal places. Read the programmed estimate from the FITS header.
 
-On the second cancellation, the host observed the Ekos queue change to `Aborted` about 0.10 s after sending the abort request. INDI still reported `CCD_EXPOSURE` as `Busy` at that point. It reached `Idle` with zero seconds remaining after about 0.66 s. These are host polling times for one run. Wait for the camera to return to idle before starting another exposure.
+On the second cancellation, the host observed the Ekos queue change to `Aborted` about 0.10 s after sending the abort request. INDI still reported `CCD_EXPOSURE` as `Busy` at that point. It reached `Idle` with zero seconds remaining after about 0.66 s. With the 5 s sparse keepalive update (`changed_.wait_for` abortable wait), live Ekos verification on RDK X5 passed a 1 s capture (`EXPTIME=1.000007 s`), a 3600 s capture cancelled after 2.5 s (UI `Aborted` in `0.087 s`, INDI `Idle` in `0.574 s`, zero stray FITS), an immediate 0.00025 s capture (`EXPTIME=0.000261 s`), a 30 s capture cancelled after 2.0 s (INDI `Idle` in `0.512 s`), and a 15 s sparse-keepalive capture (`EXPTIME=14.999990 s`, 14-bit `gcd=1`), followed by clean Ekos disconnect. Wait for the camera to return to idle before starting another exposure.
 
 ### Earlier 1.2 reference measurements without the hold
 
