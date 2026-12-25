@@ -21,11 +21,11 @@
 
 **读出间隙休眠**。每次读出完成后，传感器回到 PS06 低功耗状态，减少持续扫描。
 
-在 Windows 上用 D5100 真机测试，30 秒曝光中途取消后约 **0.48～0.79 秒**恢复空闲。短曝光和已开始的 USB 下载仍需收尾，耗时取决于所处阶段。取消不保存半张照片。退出时保持供电和 USB 连接，直到驱动清理完毕。
+在 Windows 上用 D5100 真机测试，3600 秒曝光于 0.05 s / 1 s / 10 s 取消后约 **0.45～0.76 秒**恢复空闲（连续 20 次取消循环最大 0.512 秒），**全幅 USB 下载中途取消仅需 0.019 秒（19 ms）**且不保存脏帧。退出时保持供电和 USB 连接，直到驱动清理完毕。
 
-最短设置约 232 微秒，输入 0.00025 秒时取约 261 微秒。行周期估计为 29 微秒，长曝光的延长段使用毫秒时钟。时间未经外部标定。软件上限为 3600 秒，真机完整拍摄到 60 秒。另一次设为 300 秒，拍摄 5.5 秒后取消，0.477 秒恢复空闲。
+最短设置约 232 微秒，输入 0.00025 秒时取约 261 微秒。行周期估计为 29 微秒；真机摸底已确认机身时钟（`0x68000914`）为 32 位毫秒计时器（相对主机漂移 `-66.68 ppm`），LV 保持计数（`0x8F960E84`）单位为秒（满值 30,000 秒）。三端主机均采用 5 秒稀疏保活与带 `seq` 校验的 `ExecReliable` 重试。时间未经外部标定（见 `tools/calibrate_shutter.py`）。软件上限为 3600 秒，Windows 真机已完整拍摄到 **120 秒**（60 s / 120 s 扣除下载实测 60.54 s / 120.54 s），Android OTG 已完整拍摄并保存 **60 秒**全幅。
 
-**RDK X5 真机验证**通过。KStars 3.8.5 Flatpak 中的 Ekos 启动和重启后均自动连接一台 D5100。分别设置 1 秒、0.00025 秒和 5 秒曝光，三张全幅 FITS 均保存成功。两次 30 秒曝光都在约 2 秒时取消，其中一次计时测得驱动约 **0.66 秒**恢复空闲。[安装与升级](docs/installation.zh-CN.md#rdk-x5-与-kstars-flatpak-本地模式) · [测试记录](docs/hardware-contract.md#rdk-x5-and-ekos-in-13)
+**RDK X5 与 Android 真机验证**通过。在 RDK X5（KStars 3.8.5 Flatpak / Ekos）上使用 5 秒稀疏保活新版驱动，先后完成 `1 s`、`0.00025 s` 与 `15 s`（`EXPTIME=14.999990 s`）全幅 14 位 FITS 保存；`3600 s` 曝光于 2.5 s 取消后 **`0.574 s`** 返回 INDI `Idle` 且无脏帧，`30 s` 取消 **`0.512 s`** 返回 `Idle`。在 **Android 13 手机（靛空台 OTG）**上，连续 5 轮长曝光（`30–600 s`）中途取消并切回 `100 ms` 预览后持续稳定运行 45 s（`0.7 fps`）零断连，随后完整拍完并保存一张 `60 s` 全幅图且干净断开。[安装与升级](docs/installation.zh-CN.md#rdk-x5-与-kstars-flatpak-本地模式) · [测试记录](docs/hardware-contract.md#rdk-x5-and-ekos-in-13)
 
 ## Windows 快速开始
 
@@ -50,7 +50,7 @@ powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\alpaca\build.ps1
 **Linux**，需安装 INDI 和 libusb 开发包。
 
 ~~~sh
-make -C indi
+make -C indi all test
 ./indi/d5100_libusb_test --mock
 ~~~
 

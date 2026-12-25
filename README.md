@@ -21,11 +21,11 @@ All exposures start with the SHR rolling electronic shutter. Below 0.4 s the sen
 
 Between captures the sensor returns to PS06 standby to reduce active readout time.
 
-Windows USB tests on one D5100 returned to idle in **0.48–0.79 s** after aborting 30 s exposures. A short capture or USB transfer in progress still needs to finish. Leave power and USB connected until cleanup completes.
+Windows USB tests on one D5100 returned to idle in **0.45–0.76 s** after aborting 3600 s exposures (across 0.05 s, 1 s and 10 s hold times, plus 20 consecutive abort cycles with max latency 0.512 s), and aborted full-frame USB downloads in **0.019 s** with no frame delivered. Leave power and USB connected until cleanup completes.
 
-The minimum setting is about 232 µs. A 0.00025 s request selects about 261 µs. The estimated line interval is 29 µs and the extension uses a millisecond timer. Times lack external calibration. Full-frame captures reached 60 s. A 300 s request was cancelled after 5.5 s and returned to idle in 0.477 s. The software limit remains 3600 s.
+The minimum setting is about 232 µs. A 0.00025 s request selects about 261 µs. The estimated line interval is 29 µs and hardware probing confirmed the camera clock (`0x68000914`) is a 32-bit millisecond counter (`-66.68 ppm` vs host) while the Live View hold counter (`0x8F960E84`) counts in seconds (30,000 s). All three host drivers use 5 s sparse keepalive polling with seq-checked mailbox retries (`ExecReliable`). Times lack external calibration (see `tools/calibrate_shutter.py`). Full-frame captures reached **120 s** on Windows (`60.54 s` / `120.54 s` excluding 1.15 s download) and **60 s** saved on Android OTG. The software limit remains 3600 s.
 
-On **RDK X5 with KStars 3.8.5 Flatpak**, Ekos automatically connected to one D5100 on startup and reconnected after a restart. It saved full-frame FITS files at requested exposures of 1 s, 0.00025 s and 5 s. Both 30 s exposures were cancelled about 2 s in. In the timed run the driver returned to idle about **0.66 s** after cancellation. [Setup and upgrade](docs/installation.md#rdk-x5-with-kstars-flatpak) · [Test results](docs/hardware-contract.md#rdk-x5-and-ekos-in-13)
+On **RDK X5 with KStars 3.8.5 Flatpak**, Ekos automatically connected to one D5100 on startup and reconnected after a restart. With the 5 s sparse keepalive driver, Ekos saved full-frame 14-bit FITS files at 1 s, 0.00025 s and 15 s (`EXPTIME=14.999990 s`), cancelled a 3600 s exposure after 2.5 s (`0.574 s` to INDI `Idle`, zero stray FITS), and cancelled a 30 s exposure after 2.0 s (`0.512 s` to `Idle`). On **Android 13 (Indigo Observatory OTG)**, five consecutive long-exposure aborts (`30–600 s`) switching back to `100 ms` preview ran steadily for 45 s at `0.7 fps` with zero session failures, followed by a complete 60 s full-frame capture saved to the gallery. [Setup and upgrade](docs/installation.md#rdk-x5-with-kstars-flatpak) · [Test results](docs/hardware-contract.md#rdk-x5-and-ekos-in-13)
 
 ## Windows quick start
 
@@ -50,7 +50,7 @@ powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\alpaca\build.ps1
 **Linux** with the INDI and libusb development packages installed.
 
 ~~~sh
-make -C indi
+make -C indi all test
 ./indi/d5100_libusb_test --mock
 ~~~
 
